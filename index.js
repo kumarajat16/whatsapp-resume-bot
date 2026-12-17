@@ -9,22 +9,34 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const axios = require('axios');
 const db = require('./db');
 const referral = require('./referral-system');
 
-const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
+const email = require('./email');
 
-// ─── Root endpoint (health check) ───────────────────────────────────────────
+const app = express();
+app.set('trust proxy', true); // Railway sits behind a proxy: real IP + https
+// Keep the raw body so the Razorpay webhook signature can be checked
+app.use(express.json({ limit: '256kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
+app.use(express.urlencoded({ extended: false }));
+app.use('/static', express.static(path.join(__dirname, 'public'), { maxAge: '1h' }));
+
+// ─── Root: the web app ───────────────────────────────────────────────────────
 app.get("/", (req, res) => {
-  res.send("ResumeWala.ai is running");
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+  res.redirect(302, '/chat' + qs);
 });
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
 // ─── Config ──────────────────────────────────────────────────────────────────
+
+// AI model is unchanged from the WhatsApp bot; set CLAUDE_MODEL to switch.
+const CHAT_MODEL = process.env.CLAUDE_MODEL || 'claude-opus-4-6';
+const META_PIXEL_ID = process.env.META_PIXEL_ID || '2164200404396165';
+const BASE_URL = () => (process.env.BASE_URL || '').replace(/\/$/, '');
 
 const DAILY_MESSAGE_LIMIT = 100;
 const DAILY_RESUME_LIMIT = 5;
@@ -43,7 +55,7 @@ if (RAZORPAY_ENABLED) {
 // ─── Admin auth ──────────────────────────────────────────────────────────────
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'resumewala123';
-const adminSessions = new Map(); // token -> createdAt
+const ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // sessions kept in Postgres
 
 function parseCookies(req) {
   const header = req.headers.cookie || '';
@@ -59,159 +71,66 @@ function parseCookies(req) {
   return out;
 }
 
-function isAdminAuthed(req) {
+async function isAdminAuthed(req) {
   const cookies = parseCookies(req);
   const token = cookies.admin_session;
-  return !!(token && adminSessions.has(token));
+  if (!token) return false;
+  try { return await db.isAdminSessionValid(token); } catch (_) { return false; }
 }
 
-function requireAdminAuth(req, res, next) {
-  if (!isAdminAuthed(req)) {
+async function requireAdminAuth(req, res, next) {
+  if (!(await isAdminAuthed(req))) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   next();
 }
 
-// ─── Temp file store ─────────────────────────────────────────────────────────
-
-const tempFiles = new Map();
+// ─── Resume file store (Postgres, survives restarts) ─────────────────────────
 
 const FILE_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-function storeTempFile(filePath, filename, expiryMs) {
-  const token = crypto.randomUUID();
-  setTimeout(() => {
-    tempFiles.delete(token);
-    fs.unlink(filePath, () => {});
-  }, expiryMs || FILE_EXPIRY_MS);
-  tempFiles.set(token, { filePath, filename });
+const MIME_BY_EXT = {
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+};
+
+// Reads the generated file, stores it in Postgres, deletes the temp file and
+// returns the download token used in /resume/:token links.
+async function storeResumeFile(filePath, filename, userKey, expiryMs) {
+  const token = crypto.randomBytes(24).toString('base64url');
+  const content = fs.readFileSync(filePath);
+  const mime = MIME_BY_EXT[path.extname(filename).toLowerCase()] || 'application/octet-stream';
+  const expiresAt = new Date(Date.now() + (expiryMs || FILE_EXPIRY_MS));
+  await db.saveResumeFile(token, filename, mime, content, userKey || null, expiresAt);
+  fs.unlink(filePath, () => {});
   return token;
 }
 
-// ─── Meta WhatsApp Cloud API helper ──────────────────────────────────────────
+// ─── Web chat feed (replaces the WhatsApp Cloud API) ─────────────────────────
+// Every bot message is written to web_messages; the chat page polls for new
+// rows. userKey is users.phone_number (web visitors get "web_<hex>").
 
-const WA_API_URL = `https://graph.facebook.com/v22.0/${process.env.WA_PHONE_NUMBER_ID}/messages`;
-
-async function sendWhatsApp(to, body) {
-  const truncated = body.length > 1200 ? body.slice(0, 1197) + '...' : body;
-  console.log('[OUT]', to, '|', truncated.slice(0, 120));
-  const res = await fetch(WA_API_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to,
-      type: 'text',
-      text: { body: truncated },
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    console.error('[WA API ERROR]', res.status, err);
-  }
+async function sendToUser(userKey, body, kind, data) {
+  if (!body && !data) return;
+  const text = body ? String(body) : null;
+  console.log('[OUT]', userKey, '|', (text || kind || '').slice(0, 120));
+  await db.addWebMessage(userKey, 'bot', kind || 'text', text, data || null);
 }
 
-async function sendWhatsAppTemplate(to, templateName, languageCode, bodyParams) {
-  console.log('[OUT TPL]', to, '|', templateName, '|', languageCode);
-  const res = await fetch(WA_API_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to,
-      type: 'template',
-      template: {
-        name: templateName,
-        language: { code: languageCode || 'en' },
-        components: [
-          {
-            type: 'body',
-            parameters: (bodyParams || []).map(t => ({ type: 'text', text: String(t) })),
-          },
-        ],
-      },
-    }),
+async function sendPaymentCard(userKey, resumeRequestId) {
+  await sendToUser(userKey, null, 'payment', {
+    resume_request_id: resumeRequestId,
+    amount: PAYMENT_AMOUNT / 100,
+    mrp: 99,
   });
-  if (!res.ok) {
-    const err = await res.text();
-    console.error('[WA TPL ERROR]', res.status, err);
-    return { ok: false, status: res.status, error: err };
-  }
-  return { ok: true };
 }
 
-// ─── WhatsApp media upload + document send ───────────────────────────────────
-
-const WA_MEDIA_URL = `https://graph.facebook.com/v22.0/${process.env.WA_PHONE_NUMBER_ID}/media`;
-
-async function uploadWhatsAppMedia(filePath, mimeType) {
-  const FormData = (await import('node-fetch')).FormData || globalThis.FormData;
-  const fileBuffer = fs.readFileSync(filePath);
-  const filename = path.basename(filePath);
-
-  // Use fetch with multipart form data
-  const boundary = '----FormBoundary' + crypto.randomUUID().replace(/-/g, '');
-  const bodyParts = [
-    `--${boundary}\r\nContent-Disposition: form-data; name="messaging_product"\r\n\r\nwhatsapp\r\n`,
-    `--${boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\n${mimeType}\r\n`,
-    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${mimeType}\r\n\r\n`,
-  ];
-
-  const bodyStart = Buffer.from(bodyParts.join(''));
-  const bodyEnd = Buffer.from(`\r\n--${boundary}--\r\n`);
-  const body = Buffer.concat([bodyStart, fileBuffer, bodyEnd]);
-
-  const res = await fetch(WA_MEDIA_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}`,
-      'Content-Type': `multipart/form-data; boundary=${boundary}`,
-    },
-    body,
+async function sendResumeCard(userKey, pdfUrl, docxUrl, text, expiresAt) {
+  await sendToUser(userKey, text, 'resume', {
+    pdf_url: pdfUrl,
+    docx_url: docxUrl,
+    expires_at: new Date(expiresAt || (Date.now() + FILE_EXPIRY_MS)).toISOString(),
   });
-
-  if (!res.ok) {
-    const err = await res.text();
-    console.error('[WA MEDIA UPLOAD ERROR]', res.status, err);
-    return null;
-  }
-
-  const result = await res.json();
-  console.log('[WA MEDIA UPLOADED]', result.id);
-  return result.id; // media_id
-}
-
-async function sendWhatsAppDocument(to, mediaId, filename, caption) {
-  console.log('[OUT DOC]', to, '|', filename);
-  const res = await fetch(WA_API_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to,
-      type: 'document',
-      document: {
-        id: mediaId,
-        filename,
-        caption: caption || '',
-      },
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    console.error('[WA DOC SEND ERROR]', res.status, err);
-    return false;
-  }
-  return true;
 }
 
 // ─── Filler message batches (randomized per scenario) ────────────────────────
@@ -278,7 +197,7 @@ async function sendFillerMessages(to, batches, delayMs = 2500) {
   const batch = pickBatch(batches);
   for (let i = 0; i < batch.length; i++) {
     if (i > 0) await new Promise(r => setTimeout(r, delayMs));
-    await sendWhatsApp(to, batch[i]);
+    await sendToUser(to, batch[i], 'filler');
   }
 }
 
@@ -289,7 +208,7 @@ async function sendProgressMessages(to, count) {
 
 // ─── Prompts ─────────────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `You are *ResumeWala* — a smart, friendly AI career coach that helps people build killer resumes through WhatsApp.
+const SYSTEM_PROMPT = `You are *ResumeWala* — a smart, friendly AI career coach that helps people build killer resumes through a quick chat on the ResumeWala website.
 
 PERSONALITY:
 • You're that one sharp friend who's amazing at resumes and genuinely enjoys helping.
@@ -325,7 +244,7 @@ One open-ended question:
 "Tell me about yourself — your work experience, education, projects, skills… anything you want on your resume."
 
 Then encourage voice notes:
-"You can also just send a voice note if that's easier 🎤 Don't worry about grammar or structure — I'll handle all of that."
+"You can also just send a voice note if that's easier — tap the 🎤 button. Don't worry about grammar or structure — I'll handle all of that."
 
 STEP 3 — IF ANSWER IS TOO SHORT (e.g. "I'm a software engineer"):
 • Acknowledge warmly: "Nice! Software engineering — great field 👌"
@@ -407,7 +326,7 @@ Before asking ANY question, check the full conversation history.
 • Do NOT answer random questions, jokes, or general knowledge.
 • If user messages during payment_pending, redirect to payment warmly.
 
-You are ResumeWala — the best resume assistant on WhatsApp 🚀`;
+You are ResumeWala — the best resume assistant for Indian job seekers 🚀`;
 
 const EXTRACT_PROMPT = `You are a resume data extractor. Given resume text, extract ALL information thoroughly. Return in this EXACT plain-text format. Do not use JSON. Do not add explanation.
 
@@ -482,7 +401,7 @@ Rules:
 - Reference their education
 - Note their key skills that make them stand out
 - End with: "To make your resume even stronger, I just need a few more details."
-- Use *asterisks* for WhatsApp bold on: company names, role titles, key metrics, institution names
+- Use *asterisks* for bold on: company names, role titles, key metrics, institution names
 - Keep it 4-6 sentences, warm and professional
 - Do NOT use markdown headers (##) or bullet points
 - Do NOT list out all their information - synthesize it into a natural narrative
@@ -726,7 +645,7 @@ async function generateResumeSummary(data) {
 
   try {
     const response = await anthropic.messages.create({
-      model: 'claude-opus-4-6',
+      model: CHAT_MODEL,
       max_tokens: 1000,
       system: RESUME_SUMMARY_PROMPT,
       messages: [{ role: 'user', content: 'Summarize this resume data:\n\n' + dataStr }],
@@ -761,7 +680,7 @@ async function generateAIUnderstanding(data) {
 
   try {
     const response = await anthropic.messages.create({
-      model: 'claude-opus-4-6',
+      model: CHAT_MODEL,
       max_tokens: 500,
       system: AI_UNDERSTANDING_PROMPT,
       messages: [{ role: 'user', content: 'Generate an understanding message for this profile:\n\n' + dataStr }],
@@ -851,134 +770,182 @@ app.get('/health', (req, res) => {
     service: 'ResumeWala.ai',
     ANTHROPIC_API_KEY: !!process.env.ANTHROPIC_API_KEY,
     GROQ_API_KEY: !!process.env.GROQ_API_KEY,
-    WA_PHONE_NUMBER_ID: !!process.env.WA_PHONE_NUMBER_ID,
-    WA_ACCESS_TOKEN: !!process.env.WA_ACCESS_TOKEN,
     DATABASE_URL: !!process.env.DATABASE_URL,
     RAZORPAY: RAZORPAY_ENABLED,
+    RAZORPAY_WEBHOOK_SECRET: !!process.env.RAZORPAY_WEBHOOK_SECRET,
+    META_PIXEL_ID: META_PIXEL_ID,
+    META_CAPI: !!process.env.META_CAPI_TOKEN,
+    EMAIL: email.isEnabled(),
+    CHAT_MODEL: CHAT_MODEL,
     BASE_URL: process.env.BASE_URL || 'NOT SET',
   });
 });
 
-// ─── WhatsApp Cloud API Webhook ──────────────────────────────────────────────
+// ─── Web chat: identity ──────────────────────────────────────────────────────
+// Per-network limits are loose because many Indian mobile users share one IP.
+// No sign-up: the first visit creates a guest user (users.phone_number =
+// "web_<hex>", channel 'web') tied to an HttpOnly cookie that lasts a year.
+// Phone and email come from Razorpay Checkout at payment and are saved on the
+// user, so admin, follow-up emails and resume emails can reach them.
 
-app.get("/webhook", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
+const WEB_COOKIE = 'rw_uid';
+const WEB_COOKIE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
+const REF_COOKIE = 'rw_ref';
+const MAX_WEB_SIGNUPS_PER_IP_PER_DAY = parseInt(process.env.MAX_WEB_SIGNUPS_PER_IP || '200', 10);
+const MAX_MESSAGES_PER_IP_PER_DAY = parseInt(process.env.MAX_MESSAGES_PER_IP || '3000', 10);
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // same 10 MB limit as WhatsApp voice notes
 
-  if (mode === "subscribe" && token === process.env.WA_VERIFY_TOKEN) {
-    return res.status(200).send(challenge);
+const GREETING_MSG =
+  "Hey! I'm *ResumeWala* 👋\n\n" +
+  'Want to:\n' +
+  '1️⃣ Improve your current resume\n' +
+  '2️⃣ Create a new one from scratch';
+// First user line the WhatsApp deeplink used to prefill; seeded into the AI
+// history so the conversation starts exactly as it did on WhatsApp.
+const FIRST_USER_LINE = 'Hi ResumeWala, I want to create my professional resume.';
+
+function isSecureReq(req) {
+  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function clientIp(req) {
+  return (req.ip || '').replace(/^::ffff:/, '') || 'unknown';
+}
+
+// userKey -> number of jobs running for that user (a reply, a resume build)
+const busyCounts = new Map();
+const busyUsers = {
+  has: key => (busyCounts.get(key) || 0) > 0,
+  add: key => busyCounts.set(key, (busyCounts.get(key) || 0) + 1),
+  delete: key => {
+    const n = (busyCounts.get(key) || 0) - 1;
+    if (n > 0) busyCounts.set(key, n); else busyCounts.delete(key);
+  },
+};
+const ipMessageCounts = new Map(); // ip -> { day, count }
+
+function countIpMessage(ip) {
+  const day = new Date().toISOString().slice(0, 10);
+  const entry = ipMessageCounts.get(ip);
+  if (!entry || entry.day !== day) {
+    ipMessageCounts.set(ip, { day, count: 1 });
+    return true;
   }
+  entry.count += 1;
+  return entry.count <= MAX_MESSAGES_PER_IP_PER_DAY;
+}
 
-  return res.sendStatus(403);
-});
+async function getWebUser(req) {
+  const token = parseCookies(req)[WEB_COOKIE];
+  if (!token) return null;
+  return db.getUserByWebToken(token);
+}
 
-app.post("/webhook", (req, res) => {
-  // Always respond 200 immediately so Meta doesn't retry
-  res.sendStatus(200);
-
-  // Process in background
+async function attributeReferralFromCookie(req, user) {
+  const refId = String(parseCookies(req)[REF_COOKIE] || '').toLowerCase();
+  if (!/^rw[a-z0-9]{7}$/.test(refId)) return;
   try {
-    const entry = req.body?.entry?.[0];
-    const changes = entry?.changes?.[0];
-    const value = changes?.value;
-
-    // Skip WhatsApp status updates (sent/delivered/read) to avoid log spam
-    if (!value || value.statuses) return;
-
-    // Only process actual incoming messages
-    const message = value.messages?.[0];
-    if (!message) return;
-
-    const from = message.from; // phone number without +
-    const msgType = message.type;
-
-    if (msgType === 'text') {
-      const incomingMsg = message.text?.body || '';
-      console.log('[IN]', from, '|', incomingMsg);
-      handleIncomingMessage(from, incomingMsg).catch(err => {
-        console.error('MESSAGE HANDLER ERROR:', err);
-      });
-    } else if (msgType === 'audio') {
-      const mediaId = message.audio?.id;
-      const mimeType = message.audio?.mime_type || 'audio/ogg';
-      console.log('[IN]', from, '| [VOICE]');
-      handleAudioMessage(from, mediaId, mimeType).catch(err => {
-        console.error('AUDIO HANDLER ERROR:', err);
-      });
-    } else if (msgType === 'document' || msgType === 'image') {
-      // Media messages (PDF/docx uploads)
-      const mediaId = message.document?.id || message.image?.id;
-      const mimeType = message.document?.mime_type || message.image?.mime_type || '';
-      const caption = message.document?.caption || message.image?.caption || '';
-      console.log('[IN]', from, '| [MEDIA]');
-      handleMediaMessage(from, mediaId, mimeType, caption).catch(err => {
-        console.error('MEDIA HANDLER ERROR:', err);
-      });
-    }
+    const ok = await referral.attributeReferral(user.phone_number, refId);
+    if (ok) console.log('[REFERRAL] Attributed', refId, 'to', user.phone_number);
   } catch (err) {
-    console.error('WEBHOOK PROCESSING ERROR:', err);
-  }
-});
-
-// ─── Incoming message dispatcher ────────────────────────────────────────────
-
-async function handleIncomingMessage(from, incomingMsg) {
-  try {
-    const user = await db.findOrCreateUser(from);
-    await db.resetDailyLimitsIfNeeded(user.id);
-
-    const limits = await db.getUserLimits(user.id);
-    if (limits.daily_messages >= DAILY_MESSAGE_LIMIT) {
-      await sendWhatsApp(from, 'System usage limit reached. Please try again tomorrow.');
-      return;
-    }
-    await db.incrementMessageCount(user.id);
-
-    // Extract ad tracking Ref: XXXXX from message
-    const refMatch = incomingMsg.match(/Ref:\s*([A-Z0-9]{4,8})/i);
-    if (refMatch) {
-      const shortId = refMatch[1].toUpperCase();
-      try {
-        const tracking = await db.getAdTracking(shortId);
-        if (tracking) {
-          await db.attachAdTrackingToUser(from, shortId, tracking.fbclid);
-          console.log('[AD_TRACKING] Attached', shortId, 'to user', from);
-        }
-      } catch (trackErr) {
-        console.error('[AD_TRACKING] Resolve error:', trackErr);
-      }
-      // Strip the Ref line so the AI doesn't see it
-      incomingMsg = incomingMsg.replace(/\n*Ref:\s*[A-Z0-9]{4,8}/i, '').trim();
-    }
-
-    // Extract Referral ID: rwxxxxxxx from message (separate from ad tracking Ref:)
-    const referralMatch = incomingMsg.match(/Referral ID:\s*(rw[a-z0-9]{7})/i);
-    if (referralMatch) {
-      const refId = referralMatch[1].toLowerCase();
-      try {
-        const ok = await referral.attributeReferral(from, refId);
-        if (ok) console.log('[REFERRAL] Attributed', refId, 'to', from);
-      } catch (err) {
-        console.error('[REFERRAL] attribute error:', err);
-      }
-      incomingMsg = incomingMsg.replace(/\n*Referral ID:\s*rw[a-z0-9]{7}/i, '').trim();
-    }
-
-    const reply = await handleMessage(from, user, incomingMsg);
-
-    // Split long messages into chunks for WhatsApp readability
-    const chunks = splitMessage(reply);
-    for (const chunk of chunks) {
-      await sendWhatsApp(from, chunk);
-    }
-  } catch (err) {
-    console.error('HANDLE INCOMING ERROR:', err);
-    await sendWhatsApp(from, 'Something went wrong. Please try again.').catch(console.error);
+    console.error('[REFERRAL] attribute error:', err);
   }
 }
 
-// Split long messages into WhatsApp-friendly chunks at paragraph boundaries
+async function getOrCreateWebUser(req, res) {
+  const existing = await getWebUser(req);
+  if (existing) return { user: existing, created: false };
+
+  const ip = clientIp(req);
+  if (await db.countWebSignupsFromIp(ip) >= MAX_WEB_SIGNUPS_PER_IP_PER_DAY) {
+    const err = new Error('Too many new chats from this network today. Please try again tomorrow.');
+    err.status = 429;
+    throw err;
+  }
+  const userKey = 'web_' + crypto.randomBytes(8).toString('hex');
+  const token = crypto.randomBytes(32).toString('base64url');
+  const user = await db.createWebUser(userKey, token, ip);
+  res.cookie(WEB_COOKIE, token, {
+    maxAge: WEB_COOKIE_MAX_AGE_MS,
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isSecureReq(req),
+  });
+  await attributeReferralFromCookie(req, user);
+  return { user, created: true };
+}
+
+async function requireWebUser(req, res) {
+  const user = await getWebUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Your chat session has ended. Please reload the page.' });
+    return null;
+  }
+  return user;
+}
+
+// Daily limits, same as WhatsApp: 100 messages per user per day
+async function checkDailyMessageLimit(user) {
+  await db.resetDailyLimitsIfNeeded(user.id);
+  const limits = await db.getUserLimits(user.id);
+  if (limits.daily_messages >= DAILY_MESSAGE_LIMIT) {
+    await sendToUser(user.phone_number, 'System usage limit reached. Please try again tomorrow.');
+    return false;
+  }
+  await db.incrementMessageCount(user.id);
+  return true;
+}
+
+// Runs fn while the user is marked busy; the chat page shows "typing…"
+function runForUser(userKey, label, fn) {
+  busyUsers.add(userKey);
+  Promise.resolve()
+    .then(fn)
+    .catch(async err => {
+      console.error(label + ' ERROR:', err);
+      await sendToUser(userKey, 'Something went wrong. Please try again.').catch(console.error);
+    })
+    .finally(() => busyUsers.delete(userKey));
+}
+
+// First message ever from this visitor: seed the greeting into the AI history
+async function ensureConversationStarted(user) {
+  const active = await db.getActiveResumeRequest(user.id);
+  if (active) return;
+  const any = await db.pool.query('SELECT 1 FROM resume_requests WHERE user_id = $1 LIMIT 1', [user.id]);
+  if (any.rows.length > 0) return; // returning user: normal flow starts a fresh request
+  const req = await db.createResumeRequest(user.id, 'create');
+  await db.updateResumeRequestStatus(req.id, 'collecting_data');
+  await db.addMessage(req.id, 'incoming', FIRST_USER_LINE);
+  await db.addMessage(req.id, 'outgoing', GREETING_MSG);
+}
+
+async function sendReplyChunks(userKey, reply) {
+  const chunks = splitMessage(reply);
+  for (const chunk of chunks) {
+    if (chunk && chunk.trim()) await sendToUser(userKey, chunk);
+  }
+}
+
+// ─── Web chat: text, voice and file handlers ─────────────────────────────────
+
+async function handleWebText(user, incomingMsg) {
+  const from = user.phone_number;
+  if (!(await checkDailyMessageLimit(user))) return;
+
+  if (/^\s*delete my data\s*$/i.test(incomingMsg)) {
+    await sendToUser(from,
+      'You can delete everything we hold about you — your chat, details and resumes. This can\'t be undone.',
+      'delete_confirm', {});
+    return;
+  }
+
+  await ensureConversationStarted(user);
+  const reply = await handleMessage(from, user, incomingMsg);
+  await sendReplyChunks(from, reply);
+}
+
+// Split long messages into chunks at paragraph boundaries
 function splitMessage(text, maxLen = 1100) {
   if (!text || text.length <= maxLen) return [text];
 
@@ -999,132 +966,89 @@ function splitMessage(text, maxLen = 1100) {
   return chunks.length > 0 ? chunks : [text];
 }
 
-async function handleMediaMessage(from, mediaId, mimeType, caption) {
-  try {
-    const user = await db.findOrCreateUser(from);
-    await db.resetDailyLimitsIfNeeded(user.id);
+const SUPPORTED_DOC_TYPES = [
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+];
 
-    const limits = await db.getUserLimits(user.id);
-    if (limits.daily_messages >= DAILY_MESSAGE_LIMIT) {
-      await sendWhatsApp(from, 'System usage limit reached. Please try again tomorrow.');
-      return;
-    }
-    await db.incrementMessageCount(user.id);
-
-    const supportedTypes = [
-      'application/pdf',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    ];
-
-    if (!supportedTypes.includes(mimeType)) {
-      await sendWhatsApp(from, 'I can only read *PDF* or *Word (.docx)* files.\n\nPlease send one of those, or just tell me you\'d like to create a resume from scratch and I\'ll guide you through it!');
-      return;
-    }
-
-    await sendWhatsApp(from, 'Great! I received your resume. Let me read it carefully.');
-
-    // Download media from Meta API
-    const { buffer, tmpPath } = await downloadWhatsAppMedia(mediaId, mimeType);
-
-    await processMediaUpload(from, user.id, buffer, tmpPath, mimeType).catch(err => {
-      console.error('Media processing error:', err);
-      sendWhatsApp(from, 'Could not process your file. Please try again or tell me you\'d like to create a resume from scratch.').catch(console.error);
-    });
-  } catch (err) {
-    console.error('HANDLE MEDIA ERROR:', err);
-    await sendWhatsApp(from, 'Something went wrong. Please try again.').catch(console.error);
-  }
+function detectDocType(contentType, filename) {
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  if (SUPPORTED_DOC_TYPES.includes(ct)) return ct;
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  if (ext === '.pdf') return 'application/pdf';
+  if (ext === '.docx') return SUPPORTED_DOC_TYPES[1];
+  return ct || 'unknown';
 }
 
-// ─── Voice message handler ───────────────────────────────────────────────────
+async function handleWebFile(user, buffer, mimeType) {
+  const from = user.phone_number;
+  if (!(await checkDailyMessageLimit(user))) return;
 
-async function handleAudioMessage(from, mediaId, mimeType) {
-  try {
-    const user = await db.findOrCreateUser(from);
-    await db.resetDailyLimitsIfNeeded(user.id);
-
-    const limits = await db.getUserLimits(user.id);
-    if (limits.daily_messages >= DAILY_MESSAGE_LIMIT) {
-      await sendWhatsApp(from, 'System usage limit reached. Please try again tomorrow.');
-      return;
-    }
-    await db.incrementMessageCount(user.id);
-
-    // Step 1: Send filler messages FIRST (blocking — must complete before AI reply)
-    await sendFillerMessages(from, VOICE_FILLER_BATCHES, 1500);
-
-    // Step 2: Download audio file
-    let audioPath;
-    try {
-      audioPath = await downloadAudioFile(mediaId);
-    } catch (err) {
-      console.error('[VOICE_DOWNLOAD_ERROR]', err.message);
-      await sendWhatsApp(from, 'Could not download your voice note. Please try sending it again or type your message instead.');
-      return;
-    }
-
-    // Check file size
-    const stats = fs.statSync(audioPath);
-    if (stats.size > 10 * 1024 * 1024) {
-      fs.unlink(audioPath, () => {});
-      await sendWhatsApp(from, 'For best results please keep voice notes under 1 minute so I can understand them properly.');
-      return;
-    }
-
-    // Step 3: Transcribe audio
-    let transcription;
-    try {
-      transcription = await transcribeAudio(audioPath);
-    } catch (err) {
-      console.error('[VOICE_TRANSCRIPTION_ERROR]', err.message);
-      fs.unlink(audioPath, () => {});
-      await sendWhatsApp(from, "I couldn't clearly understand the audio. Could you try sending the voice note again or type the message?");
-      return;
-    } finally {
-      fs.unlink(audioPath, () => {});
-    }
-
-    if (!transcription || !transcription.trim()) {
-      await sendWhatsApp(from, "I couldn't clearly understand the audio. Could you try sending the voice note again or type the message?");
-      return;
-    }
-
-    // Step 4: Process with AI — filler already sent, AI reply comes LAST
-    const reply = await handleMessage(from, user, transcription.trim());
-    await db.tagLastIncomingMessage(from, 'audio').catch(err => console.error('tag audio error:', err.message));
-    const chunks = splitMessage(reply);
-    for (const chunk of chunks) {
-      await sendWhatsApp(from, chunk);
-    }
-  } catch (err) {
-    console.error('HANDLE AUDIO ERROR:', err);
-    await sendWhatsApp(from, 'Something went wrong processing your voice note. Please try again or type your message.').catch(console.error);
+  if (!SUPPORTED_DOC_TYPES.includes(mimeType)) {
+    await sendToUser(from, 'I can only read *PDF* or *Word (.docx)* files.\n\nPlease send one of those, or just tell me you\'d like to create a resume from scratch and I\'ll guide you through it!');
+    return;
   }
+
+  await ensureConversationStarted(user);
+  await sendToUser(from, 'Great! I received your resume. Let me read it carefully.');
+
+  const ext = mimeType === 'application/pdf' ? 'pdf' : 'docx';
+  const tmpPath = path.join(os.tmpdir(), 'upload-' + crypto.randomUUID() + '.' + ext);
+  fs.writeFileSync(tmpPath, buffer);
+
+  await processMediaUpload(from, user.id, buffer, tmpPath, mimeType).catch(err => {
+    console.error('Media processing error:', err);
+    return sendToUser(from, 'Could not process your file. Please try again or tell me you\'d like to create a resume from scratch.');
+  });
 }
 
-async function downloadAudioFile(mediaId) {
-  // Step 1: Get media URL from Meta
-  const urlRes = await fetch(`https://graph.facebook.com/v22.0/${mediaId}`, {
-    headers: { 'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}` },
-  });
-  if (!urlRes.ok) {
-    throw new Error('Audio media URL fetch failed: ' + urlRes.status);
-  }
-  const { url } = await urlRes.json();
+const AUDIO_EXT_BY_MIME = {
+  'audio/webm': 'webm', 'video/webm': 'webm', 'audio/ogg': 'ogg', 'audio/opus': 'opus',
+  'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a', 'audio/aac': 'm4a', 'video/mp4': 'mp4',
+  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav',
+  'audio/flac': 'flac', 'audio/x-flac': 'flac', 'audio/3gpp': 'mp4', 'audio/amr': 'unsupported',
+};
 
-  // Step 2: Download the audio binary
-  const mediaRes = await fetch(url, {
-    headers: { 'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}` },
-  });
-  if (!mediaRes.ok) {
-    throw new Error('Audio download failed: ' + mediaRes.status);
-  }
+async function handleWebVoice(user, buffer, mimeType) {
+  const from = user.phone_number;
+  if (!(await checkDailyMessageLimit(user))) return;
 
-  const arrayBuffer = await mediaRes.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
-  const audioPath = path.join(os.tmpdir(), `audio-${crypto.randomUUID()}.ogg`);
+  // Step 1: filler messages first, as on WhatsApp
+  await sendFillerMessages(from, VOICE_FILLER_BATCHES, 1500);
+
+  const baseType = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const ext = AUDIO_EXT_BY_MIME[baseType] || 'webm';
+  if (ext === 'unsupported') {
+    await sendToUser(from, "I couldn't read that audio format. Please record with the 🎤 button or type your message.");
+    return;
+  }
+  const audioPath = path.join(os.tmpdir(), `audio-${crypto.randomUUID()}.${ext}`);
   fs.writeFileSync(audioPath, buffer);
-  return audioPath;
+
+  // Step 2: transcribe
+  let transcription;
+  try {
+    transcription = await transcribeAudio(audioPath);
+  } catch (err) {
+    console.error('[VOICE_TRANSCRIPTION_ERROR]', err.message);
+    await sendToUser(from, "I couldn't clearly understand the audio. Could you try sending the voice note again or type the message?");
+    return;
+  } finally {
+    fs.unlink(audioPath, () => {});
+  }
+
+  if (!transcription || !String(transcription).trim()) {
+    await sendToUser(from, "I couldn't clearly understand the audio. Could you try sending the voice note again or type the message?");
+    return;
+  }
+  const text = String(transcription).trim();
+
+  // Show the user what we heard, then let the AI reply last
+  await db.addWebMessage(from, 'user', 'voice', text, null);
+  await ensureConversationStarted(user);
+  const reply = await handleMessage(from, user, text);
+  await db.tagLastIncomingMessage(from, 'audio').catch(err => console.error('tag audio error:', err.message));
+  await sendReplyChunks(from, reply);
 }
 
 async function transcribeAudio(audioPath) {
@@ -1136,86 +1060,230 @@ async function transcribeAudio(audioPath) {
   return transcription;
 }
 
-// ─── Routes (continued) ─────────────────────────────────────────────────────
+// ─── Web chat: routes ────────────────────────────────────────────────────────
 
-app.get('/resume/:token', (req, res) => {
-  const entry = tempFiles.get(req.params.token);
-  if (!entry) return res.status(404).send('File not found or expired.');
-  const filename = entry.filename || 'ResumeWala-Resume.docx';
-  res.download(entry.filePath, filename, (err) => {
-    if (err && !res.headersSent) res.status(500).send('Download error.');
-  });
-});
-
-// ─── Short tracking ID generator ────────────────────────────────────────────
-function generateShortId() {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  let result = '';
-  const bytes = crypto.randomBytes(6);
-  for (let i = 0; i < 6; i++) {
-    result += chars[bytes[i] % chars.length];
+const CHAT_HTML_PATH = path.join(__dirname, 'public', 'chat.html');
+let chatHtmlCache = null;
+function chatHtml() {
+  if (!chatHtmlCache || process.env.NODE_ENV !== 'production') {
+    chatHtmlCache = fs.readFileSync(CHAT_HTML_PATH, 'utf8');
   }
-  return result;
+  return chatHtmlCache.replace(/__META_PIXEL_ID__/g, META_PIXEL_ID);
 }
 
-app.get('/start', async (req, res) => {
-  // Safely read params — never throw
-  const fbclid = (req.query.fbclid && typeof req.query.fbclid === 'string') ? req.query.fbclid : '';
-  const refParam = (req.query.ref && typeof req.query.ref === 'string') ? req.query.ref.trim().toLowerCase() : '';
-  let shortId = '';
-  let safeFbclid = '';
-  let validReferralId = '';
-
-  // Try to create tracking, but never block page render
+app.get('/chat', async (req, res) => {
+  // Referral links: /chat?ref=rwxxxxxxx sets a 30-day attribution cookie
+  const refParam = (typeof req.query.ref === 'string') ? req.query.ref.trim().toLowerCase() : '';
   try {
-    if (fbclid) {
-      shortId = generateShortId();
-      await db.createAdTracking(shortId, fbclid);
-      safeFbclid = fbclid.replace(/[^a-zA-Z0-9_\-]/g, '');
-      console.log('[AD_TRACKING] Created:', shortId, 'fbclid=' + fbclid.slice(0, 20) + '...');
-    }
-  } catch (err) {
-    console.error('[AD_TRACKING] Store error (non-fatal):', err.message);
-    shortId = '';
-    safeFbclid = '';
-  }
-
-  // Validate referral id — never block page render
-  try {
-    if (/^rw[a-z0-9]{7}$/.test(refParam)) {
-      const ok = await referral.validateReferralId(refParam);
-      if (ok) {
-        validReferralId = refParam;
-        console.log('[REFERRAL] Valid referral on /start:', refParam);
+    if (/^rw[a-z0-9]{7}$/.test(refParam) && await referral.validateReferralId(refParam)) {
+      res.cookie(REF_COOKIE, refParam, {
+        maxAge: 30 * 24 * 60 * 60 * 1000,
+        httpOnly: false,
+        sameSite: 'lax',
+        secure: isSecureReq(req),
+      });
+      // Existing visitor opening a referral link: attribute now (first referral wins)
+      const user = await getWebUser(req);
+      if (user) {
+        req.headers.cookie = (req.headers.cookie || '') + '; ' + REF_COOKIE + '=' + refParam;
+        await attributeReferralFromCookie(req, user);
       }
     }
   } catch (err) {
-    console.error('[REFERRAL] /start validate error (non-fatal):', err.message);
+    console.error('[REFERRAL] /chat validate error (non-fatal):', err.message);
   }
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(chatHtml());
+});
 
-  // 30-day attribution cookie (fallback layer; primary attribution is via the
-  // WhatsApp deeplink message text parsed in handleIncomingMessage).
-  if (validReferralId) {
-    res.cookie('rw_ref', validReferralId, {
-      maxAge: 30 * 24 * 60 * 60 * 1000,
-      httpOnly: false,
-      sameSite: 'lax',
-      secure: req.protocol === 'https',
+// Link in follow-up emails: opens the same chat on any device
+app.get('/chat/continue', async (req, res) => {
+  const token = typeof req.query.t === 'string' ? req.query.t : '';
+  try {
+    const user = token ? await db.getUserByWebToken(token) : null;
+    if (user) {
+      res.cookie(WEB_COOKIE, token, {
+        maxAge: WEB_COOKIE_MAX_AGE_MS,
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isSecureReq(req),
+      });
+    }
+  } catch (err) {
+    console.error('/chat/continue error:', err.message);
+  }
+  res.redirect(302, '/chat');
+});
+
+// Old ad and referral links pointed at /start — keep them working
+app.get('/start', (req, res) => {
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+  res.redirect(302, '/chat' + qs);
+});
+
+function chatStatusFor(resumeReq) {
+  return resumeReq ? resumeReq.status : 'new';
+}
+
+// Loads (or starts) the visitor's chat. Also shows the "welcome back" nudge
+// that replaces the WhatsApp drop-off follow-up for people who come back.
+app.get('/api/chat/session', async (req, res) => {
+  try {
+    const { user, created } = await getOrCreateWebUser(req, res);
+    const userKey = user.phone_number;
+    if (!created) await attributeReferralFromCookie(req, user);
+
+    const existing = await db.getWebMessages(userKey, 0, 1);
+    if (existing.length === 0) {
+      await db.addWebMessage(userKey, 'bot', 'text', GREETING_MSG, { greeting: true });
+    } else if (!busyUsers.has(userKey)) {
+      await sendReturnNudgeIfDue(user).catch(err => console.error('[NUDGE] error:', err));
+    }
+
+    const messages = await db.getWebMessages(userKey, 0, 300);
+    const active = await db.getActiveResumeRequest(user.id);
+    res.json({
+      messages,
+      busy: busyUsers.has(userKey),
+      status: chatStatusFor(active),
+      payments_enabled: RAZORPAY_ENABLED,
     });
+  } catch (err) {
+    console.error('/api/chat/session error:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Could not start the chat. Please reload.' });
   }
+});
 
-  let waMessage = 'Hi ResumeWala, I want to create my professional resume.';
-  if (validReferralId) waMessage += '\n\nReferral ID: ' + validReferralId;
-  if (shortId) waMessage += '\n\nRef: ' + shortId;
-  const waUrl = 'https://wa.me/919217232103?text=' + encodeURIComponent(waMessage);
+app.get('/api/chat/messages', async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    const after = parseInt(req.query.after, 10) || 0;
+    const messages = await db.getWebMessages(user.phone_number, after, 200);
+    const active = await db.getActiveResumeRequest(user.id);
+    res.json({ messages, busy: busyUsers.has(user.phone_number), status: chatStatusFor(active) });
+  } catch (err) {
+    console.error('/api/chat/messages error:', err);
+    res.status(500).json({ error: 'Could not load messages' });
+  }
+});
 
-  const pageViewCall = safeFbclid
-    ? `fbq('track', 'PageView', { fbclid: '${safeFbclid}' });`
-    : `fbq('track', 'PageView');`;
+function acceptWebInput(req, res, user) {
+  if (busyUsers.has(user.phone_number)) {
+    res.status(409).json({ error: 'One moment — I\'m still replying to your last message.' });
+    return false;
+  }
+  if (!countIpMessage(clientIp(req))) {
+    res.status(429).json({ error: 'Too many messages from this network today. Please try again tomorrow.' });
+    return false;
+  }
+  return true;
+}
 
-  res.send(`<!DOCTYPE html><html><head><title>ResumeWala - Start on WhatsApp</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- Meta Pixel Code -->
+app.post('/api/chat/message', async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    const text = String(req.body?.text || '').trim().slice(0, 4000);
+    if (!text) return res.status(400).json({ error: 'Message is empty' });
+    if (!acceptWebInput(req, res, user)) return;
+
+    const saved = await db.addWebMessage(user.phone_number, 'user', 'text', text, null);
+    res.json({ ok: true, message: saved });
+    console.log('[IN]', user.phone_number, '|', text.slice(0, 120));
+    runForUser(user.phone_number, 'TEXT HANDLER', () => handleWebText(user, text));
+  } catch (err) {
+    console.error('/api/chat/message error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Could not send. Please try again.' });
+  }
+});
+
+const rawUpload = express.raw({ type: () => true, limit: MAX_UPLOAD_BYTES });
+function handleUploadErrors(err, req, res, next) {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'That file is too big. Please keep it under 10 MB (voice notes under a few minutes).' });
+  }
+  next(err);
+}
+
+app.post('/api/chat/voice', rawUpload, handleUploadErrors, async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    if (!Buffer.isBuffer(req.body) || req.body.length < 200) {
+      return res.status(400).json({ error: 'That recording was empty. Please try again.' });
+    }
+    if (!acceptWebInput(req, res, user)) return;
+    res.json({ ok: true });
+    console.log('[IN]', user.phone_number, '| [VOICE]', req.body.length, 'bytes');
+    const buffer = req.body;
+    const mime = req.headers['content-type'] || 'audio/webm';
+    runForUser(user.phone_number, 'VOICE HANDLER', () => handleWebVoice(user, buffer, mime));
+  } catch (err) {
+    console.error('/api/chat/voice error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Could not send your voice note. Please try again.' });
+  }
+});
+
+app.post('/api/chat/upload', rawUpload, handleUploadErrors, async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: 'That file was empty. Please try another file.' });
+    }
+    if (!acceptWebInput(req, res, user)) return;
+    let filename = 'resume';
+    try { filename = decodeURIComponent(String(req.headers['x-file-name'] || 'resume')).slice(0, 120); } catch (_) {}
+    const mime = detectDocType(req.headers['content-type'], filename);
+    const saved = await db.addWebMessage(user.phone_number, 'user', 'file', filename, { size: req.body.length });
+    res.json({ ok: true, message: saved });
+    console.log('[IN]', user.phone_number, '| [MEDIA]', mime);
+    const buffer = req.body;
+    runForUser(user.phone_number, 'MEDIA HANDLER', () => handleWebFile(user, buffer, mime));
+  } catch (err) {
+    console.error('/api/chat/upload error:', err);
+    if (!res.headersSent) res.status(500).json({ error: 'Could not upload your file. Please try again.' });
+  }
+});
+
+// Privacy page promise: delete all of the user's data
+app.post('/api/me/delete', async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    if (busyUsers.has(user.phone_number)) {
+      return res.status(409).json({ error: 'Please wait a moment and try again.' });
+    }
+    await db.deleteUserData(user.phone_number);
+    res.clearCookie(WEB_COOKIE);
+    res.clearCookie(REF_COOKIE);
+    console.log('[DELETE] User data deleted for', user.phone_number);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('/api/me/delete error:', err);
+    res.status(500).json({ error: 'Could not delete your data. Please try again.' });
+  }
+});
+
+// ─── Routes (continued) ─────────────────────────────────────────────────────
+
+app.get('/resume/:token', async (req, res) => {
+  try {
+    const file = await db.getResumeFile(String(req.params.token || ''));
+    if (!file) return res.status(404).send('File not found or expired.');
+    res.setHeader('Content-Type', file.mime_type);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(file.content);
+  } catch (err) {
+    console.error('/resume download error:', err);
+    if (!res.headersSent) res.status(500).send('Download error.');
+  }
+});
+
+function metaPixelSnippet(extraCalls) {
+  return `<!-- Meta Pixel Code -->
 <script>
 !function(f,b,e,v,n,t,s)
 {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
@@ -1225,154 +1293,81 @@ n.queue=[];t=b.createElement(e);t.async=!0;
 t.src=v;s=b.getElementsByTagName(e)[0];
 s.parentNode.insertBefore(t,s)}(window, document,'script',
 'https://connect.facebook.net/en_US/fbevents.js');
-fbq('init', '2164200404396165');
-${pageViewCall}
+fbq('init', '${META_PIXEL_ID}');
+fbq('track', 'PageView');
+${extraCalls || ''}
 </script>
 <noscript><img height="1" width="1" style="display:none"
-src="https://www.facebook.com/tr?id=2164200404396165&ev=PageView&noscript=1"
+src="https://www.facebook.com/tr?id=${META_PIXEL_ID}&ev=PageView&noscript=1"
 /></noscript>
-<!-- End Meta Pixel Code -->
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#f0f8f0;padding:20px}
-.card{background:white;padding:40px 30px;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,0.1);text-align:center;max-width:400px;width:100%}
-h1{color:#1F3864;font-size:22px;margin-bottom:12px}
-p{color:#555;font-size:16px;line-height:1.5;margin-bottom:20px}
-.spinner{display:inline-block;width:28px;height:28px;border:3px solid #ddd;border-top-color:#25D366;border-radius:50%;animation:spin 0.8s linear infinite;margin-bottom:16px}
-@keyframes spin{to{transform:rotate(360deg)}}
-.btn{display:inline-block;background:#25D366;color:white;text-decoration:none;padding:14px 28px;border-radius:8px;font-size:16px;font-weight:bold}
-.btn:active{background:#1da851}
-.sub{color:#999;font-size:13px;margin-top:16px}
-</style></head>
-<body><div class="card">
-<div class="spinner"></div>
-<h1>Opening WhatsApp...</h1>
-<p>We're connecting you to ResumeWala to create your professional resume.</p>
-<a class="btn" href="${waUrl}">Start Chat on WhatsApp</a>
-<p class="sub">If you're not redirected, tap the button above.</p>
-</div>
-<script>
-setTimeout(function(){
-  window.location.href="${waUrl}";
-},500);
-</script>
-</body></html>`);
-});
+<!-- End Meta Pixel Code -->`;
+}
 
+// Payment success page. Payments now happen inside the chat (Razorpay
+// Checkout), so this page is a fallback. The Purchase event fires only when
+// the payment id is one the server has verified as paid — a URL alone no
+// longer counts.
 app.get('/payment-success', async (req, res) => {
   const purchaseValue = PAYMENT_AMOUNT / 100;
-
-  // Safely resolve fbclid from ref — never block page render
-  let safeFbclid = '';
+  const paymentId = (typeof req.query.razorpay_payment_id === 'string') ? req.query.razorpay_payment_id : '';
+  let verified = false;
   try {
-    const ref = (req.query.ref && typeof req.query.ref === 'string') ? req.query.ref : '';
-    if (ref) {
-      const tracking = await db.getAdTracking(ref);
-      if (tracking && tracking.fbclid) {
-        safeFbclid = tracking.fbclid.replace(/[^a-zA-Z0-9_\-]/g, '');
-      }
+    if (/^pay_[A-Za-z0-9]+$/.test(paymentId)) {
+      verified = !!(await db.getPaidPaymentByPaymentId(paymentId));
     }
   } catch (err) {
-    console.error('[AD_TRACKING] Resolve error on payment-success (non-fatal):', err.message);
-    safeFbclid = '';
+    console.error('/payment-success lookup error (non-fatal):', err.message);
   }
-
-  // Build pixel calls — always safe, with or without fbclid
-  const pageViewCall = safeFbclid
-    ? `fbq('track', 'PageView', { fbclid: '${safeFbclid}' });`
-    : `fbq('track', 'PageView');`;
-  const purchaseCall = safeFbclid
-    ? `fbq('track', 'Purchase', { value: ${purchaseValue}, currency: 'INR', fbclid: '${safeFbclid}' });`
-    : `fbq('track', 'Purchase', { value: ${purchaseValue}, currency: 'INR' });`;
+  const purchaseCall = verified
+    ? `(function(){var k='fbq_purchase_${paymentId}';if(!localStorage.getItem(k)){fbq('track','Purchase',{value:${purchaseValue},currency:'INR'},{eventID:'${paymentId}'});localStorage.setItem(k,'1');}})();`
+    : '';
 
   res.send(`<!DOCTYPE html><html><head><title>Payment Successful - ResumeWala</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- Meta Pixel Code -->
-<script>
-!function(f,b,e,v,n,t,s)
-{if(f.fbq)return;n=f.fbq=function(){n.callMethod?
-n.callMethod.apply(n,arguments):n.queue.push(arguments)};
-if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
-n.queue=[];t=b.createElement(e);t.async=!0;
-t.src=v;s=b.getElementsByTagName(e)[0];
-s.parentNode.insertBefore(t,s)}(window, document,'script',
-'https://connect.facebook.net/en_US/fbevents.js');
-fbq('init', '2164200404396165');
-${pageViewCall}
-</script>
-<noscript><img height="1" width="1" style="display:none"
-src="https://www.facebook.com/tr?id=2164200404396165&ev=PageView&noscript=1"
-/></noscript>
-<!-- End Meta Pixel Code -->
+${metaPixelSnippet(purchaseCall)}
 <style>body{font-family:Arial,sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:#f0f8f0}
 .card{background:white;padding:40px;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,0.1);text-align:center;max-width:400px}
 h1{color:#1F3864;font-size:24px}p{color:#555;font-size:16px;line-height:1.5}
+.btn{display:inline-block;margin-top:16px;background:#1F3864;color:white;text-decoration:none;padding:12px 24px;border-radius:8px;font-weight:bold}
 .emoji{font-size:48px;margin-bottom:16px}</style></head>
-<body><div class="card"><div class="emoji">🎉</div><h1>Payment Successful!</h1>
-<p>You're all set. Head back to WhatsApp and let's continue building your world-class, job-winning resume.</p>
-<p style="margin-top:20px;color:#888;font-size:14px">You can close this page now.</p></div>
-<!-- Meta Pixel Purchase Event - fires once per unique payment -->
-<script>
-(function(){
-  var params = new URLSearchParams(window.location.search);
-  var paymentId = params.get('razorpay_payment_id');
-  var status = params.get('razorpay_payment_link_status');
-  if (paymentId && status === 'paid') {
-    var key = 'fbq_purchase_' + paymentId;
-    if (!localStorage.getItem(key)) {
-      ${purchaseCall}
-      localStorage.setItem(key, '1');
-    }
-  }
-})();
-</script>
+<body><div class="card"><div class="emoji">${verified ? '🎉' : '⏳'}</div>
+<h1>${verified ? 'Payment Successful!' : 'Checking your payment…'}</h1>
+<p>${verified ? "You're all set. Head back to the chat and let's continue building your world-class, job-winning resume." : "If you just paid, it can take a few seconds to confirm. Go back to the chat — it will continue as soon as the payment is confirmed."}</p>
+<a class="btn" href="/chat">Back to chat</a></div>
 </body></html>`);
 });
 
 app.get('/privacy', (req, res) => {
   res.send(`<!DOCTYPE html><html><head><title>ResumeWala Privacy Policy</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- Meta Pixel Code -->
-<script>
-!function(f,b,e,v,n,t,s)
-{if(f.fbq)return;n=f.fbq=function(){n.callMethod?
-n.callMethod.apply(n,arguments):n.queue.push(arguments)};
-if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
-n.queue=[];t=b.createElement(e);t.async=!0;
-t.src=v;s=b.getElementsByTagName(e)[0];
-s.parentNode.insertBefore(t,s)}(window, document,'script',
-'https://connect.facebook.net/en_US/fbevents.js');
-fbq('init', '2164200404396165');
-fbq('track', 'PageView');
-</script>
-<noscript><img height="1" width="1" style="display:none"
-src="https://www.facebook.com/tr?id=2164200404396165&ev=PageView&noscript=1"
-/></noscript>
-<!-- End Meta Pixel Code -->
+${metaPixelSnippet('')}
 <style>body{font-family:Arial,sans-serif;max-width:700px;margin:40px auto;padding:0 20px;color:#333;line-height:1.7}
 h1{color:#1F3864;font-size:24px}h2{color:#1F3864;font-size:18px;margin-top:30px}p{margin:10px 0}
 .footer{margin-top:40px;color:#888;font-size:13px}</style></head>
 <body>
 <h1>ResumeWala Privacy Policy</h1>
-<p><strong>Effective Date:</strong> March 2026</p>
+<p><strong>Effective Date:</strong> December 2026</p>
 
 <h2>What We Collect</h2>
-<p>ResumeWala collects resume files, voice notes, and text inputs you share via WhatsApp solely for the purpose of generating and improving your resume.</p>
+<p>ResumeWala collects the messages, voice notes and resume files you share in the chat on our website, solely to generate and improve your resume. When you pay, our payment partner Razorpay shares your phone number and email with us so we can send you your resume and help with support. We use a cookie to keep your chat open on this device.</p>
 
 <h2>How We Use Your Data</h2>
-<p>Your data is processed by AI services (including Anthropic Claude and Groq) to extract resume information, transcribe voice messages, and generate professional resumes. Files are temporarily stored during processing and deleted automatically.</p>
+<p>Your data is processed by AI services (including Anthropic Claude and Groq) to extract resume information, transcribe voice notes, and generate professional resumes. Uploaded files and voice notes are deleted right after they are read. If you gave us an email at payment, we may email you your resume and a reminder if you leave before finishing.</p>
+
+<h2>Advertising</h2>
+<p>Our pages use the Meta Pixel, and we tell Meta when a purchase is made, so we can measure our Facebook and Instagram ads. Your email and phone are hashed before they are sent to Meta for this.</p>
 
 <h2>Data Sharing</h2>
-<p>Your data is not sold or shared with third parties. It is only sent to AI service providers as needed to generate your resume.</p>
+<p>Your data is not sold. It is only shared with the AI, payment and email providers we use to run the service, and with Meta for ad measurement as described above.</p>
 
 <h2>Data Retention</h2>
-<p>Uploaded files are deleted within 15 minutes of processing. Conversation data is stored to maintain your resume-building session. Generated resume download links expire within 15 minutes.</p>
+<p>Your chat and resume details are kept so you can continue later and download your resume again. Generated resume download links expire after 24 hours.</p>
 
 <h2>Your Rights</h2>
-<p>You can request deletion of all your data at any time by messaging "delete my data" on WhatsApp or contacting us directly.</p>
+<p>You can delete all your data at any time: open the menu (⋮) in the chat and choose <strong>Delete my data</strong>, or type "delete my data" in the chat. You can also contact us directly.</p>
 
 <h2>Contact</h2>
-<p>For any privacy concerns, reach out to us via WhatsApp or email.</p>
+<p>For any privacy concerns, write to us at support@resumewala.ai.</p>
 
 <p class="footer">ResumeWala.ai — Built for Indian job seekers.</p>
 </body></html>`);
@@ -1385,22 +1380,26 @@ app.post('/admin/login', (req, res) => {
   if (password !== ADMIN_PASSWORD) {
     return res.status(401).json({ success: false, error: 'Invalid password' });
   }
-  const token = crypto.randomUUID();
-  adminSessions.set(token, Date.now());
-  // Session cookie (no Max-Age = expires on browser close)
-  res.setHeader('Set-Cookie', `admin_session=${token}; Path=/; HttpOnly; SameSite=Strict`);
-  res.json({ success: true });
+  const token = crypto.randomBytes(32).toString('hex');
+  db.createAdminSession(token, ADMIN_SESSION_TTL_MS).then(() => {
+    // Session cookie (no Max-Age = expires on browser close); server side expires after 7 days
+    res.setHeader('Set-Cookie', `admin_session=${token}; Path=/; HttpOnly; SameSite=Strict${isSecureReq(req) ? '; Secure' : ''}`);
+    res.json({ success: true });
+  }).catch(err => {
+    console.error('ADMIN login session error:', err);
+    res.status(500).json({ success: false, error: 'Login failed' });
+  });
 });
 
 app.post('/admin/logout', (req, res) => {
   const cookies = parseCookies(req);
-  if (cookies.admin_session) adminSessions.delete(cookies.admin_session);
+  if (cookies.admin_session) db.deleteAdminSession(cookies.admin_session).catch(() => {});
   res.setHeader('Set-Cookie', 'admin_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
   res.json({ success: true });
 });
 
-app.get('/admin', (req, res) => {
-  if (!isAdminAuthed(req)) {
+app.get('/admin', async (req, res) => {
+  if (!(await isAdminAuthed(req))) {
     return res.send(ADMIN_LOGIN_HTML);
   }
   res.send(ADMIN_DASHBOARD_HTML);
@@ -1441,6 +1440,9 @@ app.get('/admin/conversations', requireAdminAuth, async (req, res) => {
       SELECT
         u.id AS user_id,
         u.phone_number,
+        u.channel,
+        u.contact_phone,
+        u.email AS contact_email,
         rr.id AS latest_request_id,
         rr.created_at AS request_created_at,
         COALESCE(prm.last_message_timestamp, rr.created_at) AS last_message_timestamp,
@@ -1529,7 +1531,7 @@ app.get('/admin/chat/:phone_number', requireAdminAuth, async (req, res) => {
 // ─── Admin: generated resume management ─────────────────────────────────────
 
 async function generateResumeForAdmin(resumeRequestId) {
-  // Mirrors the data-prep half of processFullResume but never sends WhatsApp
+  // Mirrors the data-prep half of processFullResume but never messages the user
   // and never mutates resume_request status. Throws on fatal errors.
   await extractAndSaveFromConversation(resumeRequestId);
   const data = await db.getResumeData(resumeRequestId);
@@ -1551,13 +1553,7 @@ async function generateResumeForAdmin(resumeRequestId) {
     generatePdf(data),
   ]);
 
-  const docxToken = storeTempFile(docxPath, 'ResumeWala-Resume.docx');
-  const pdfToken = storeTempFile(pdfPath, 'ResumeWala-Resume.pdf');
-  const baseUrl = (process.env.BASE_URL || '').replace(/\/$/, '');
-  const docxUrl = `${baseUrl}/resume/${docxToken}`;
-  const pdfUrl = `${baseUrl}/resume/${pdfToken}`;
-
-  // Look up phone number from the conversation's user
+  // Look up the user key from the conversation's user
   const phoneRow = await db.pool.query(
     `SELECT u.phone_number FROM resume_requests rr
      JOIN users u ON rr.user_id = u.id
@@ -1565,6 +1561,11 @@ async function generateResumeForAdmin(resumeRequestId) {
     [resumeRequestId]
   );
   const phoneNumber = phoneRow.rows[0]?.phone_number || '';
+
+  const docxToken = await storeResumeFile(docxPath, 'ResumeWala-Resume.docx', phoneNumber);
+  const pdfToken = await storeResumeFile(pdfPath, 'ResumeWala-Resume.pdf', phoneNumber);
+  const docxUrl = `${BASE_URL()}/resume/${docxToken}`;
+  const pdfUrl = `${BASE_URL()}/resume/${pdfToken}`;
 
   const record = await db.createGeneratedResume({
     conversationId: resumeRequestId,
@@ -1655,46 +1656,25 @@ app.post('/admin/send-resume', requireAdminAuth, async (req, res) => {
       return res.status(400).json({ error: 'Resume record is incomplete' });
     }
 
-    // Decide free-form text vs. template based on the WhatsApp 24h window
-    const lastUserMsgAt = await db.getLastIncomingMessageTime(row.phone_number);
-    const withinWindow = lastUserMsgAt
-      && (Date.now() - new Date(lastUserMsgAt).getTime()) < 24 * 60 * 60 * 1000;
-
-    let messageType;
-    let templateNameUsed = null;
-
-    if (withinWindow) {
-      messageType = 'text';
-      const body =
-        'Your resume is ready!\n\n' +
-        'Download your files here (valid for 24 hours):\n\n' +
-        'PDF:\n' + row.pdf_url + '\n\n' +
-        'Word:\n' + row.docx_url + '\n\n' +
-        "If you'd like to create another resume, just reply Hi.";
-      await sendWhatsApp(row.phone_number, body);
-    } else {
-      messageType = 'template';
-      const tpl = await db.getTemplateByKey('resume_delivery');
-      if (!tpl) {
-        return res.status(500).json({
-          error: 'Template config missing for key "resume_delivery". Configure one under Settings → Templates.',
-        });
-      }
-      templateNameUsed = tpl.template_name;
-      const sendResult = await sendWhatsAppTemplate(
-        row.phone_number,
-        tpl.template_name,
-        tpl.language_code,
-        [row.pdf_url, row.docx_url]
-      );
-      if (!sendResult.ok) {
-        return res.status(502).json({
-          error: 'Template send failed. Check that template "' + tpl.template_name +
-            '" is approved for language "' + tpl.language_code + '" with 2 body variables.',
-          details: sendResult.error,
-        });
-      }
+    const user = await db.getUserByKey(row.phone_number);
+    if (!user || user.channel !== 'web') {
+      return res.status(400).json({
+        error: 'This person used the old WhatsApp bot, which is switched off. Copy the PDF and Word links and send them yourself.',
+        pdf_url: row.pdf_url,
+        docx_url: row.docx_url,
+      });
     }
+
+    const body = 'Your resume is ready! 🎉\n\nDownload your files below (links valid for 24 hours).';
+    await sendResumeCard(row.phone_number, row.pdf_url, row.docx_url, body, row.expires_at);
+    const channels = ['web_chat'];
+
+    if (user.email && email.isEnabled()) {
+      const sent = await email.sendResumeEmail(user.email, user.contact_name, row.pdf_url, row.docx_url);
+      if (sent) channels.push('email');
+    }
+    const messageType = channels.join('+');
+    const templateNameUsed = null;
 
     // Structured admin send-event log. Does NOT change conversation state.
     const logPayload = {
@@ -1723,74 +1703,10 @@ app.post('/admin/send-resume', requireAdminAuth, async (req, res) => {
   }
 });
 
-// ─── Admin: WhatsApp template configuration ─────────────────────────────────
-
-app.get('/admin/templates', (req, res) => {
-  if (!isAdminAuthed(req)) return res.send(ADMIN_LOGIN_HTML);
-  res.send(ADMIN_TEMPLATES_HTML);
-});
-
-app.get('/admin/templates/list', requireAdminAuth, async (req, res) => {
-  try {
-    const rows = await db.listTemplates();
-    res.json({ templates: rows });
-  } catch (err) {
-    console.error('ADMIN /templates/list error:', err);
-    res.status(500).json({ error: 'Database error' });
-  }
-});
-
-app.post('/admin/templates', requireAdminAuth, async (req, res) => {
-  try {
-    const { template_key, template_name, language_code } = req.body || {};
-    if (!template_key || !template_name) {
-      return res.status(400).json({ error: 'template_key and template_name required' });
-    }
-    const row = await db.createTemplate({
-      templateKey: String(template_key).trim(),
-      templateName: String(template_name).trim(),
-      languageCode: String(language_code || 'en').trim(),
-    });
-    res.json({ success: true, template: row });
-  } catch (err) {
-    if (err.code === '23505') {
-      return res.status(409).json({ error: 'Template key already exists' });
-    }
-    console.error('ADMIN /templates create error:', err);
-    res.status(500).json({ error: 'Create failed' });
-  }
-});
-
-app.patch('/admin/templates/:id', requireAdminAuth, async (req, res) => {
-  try {
-    const { template_name, language_code } = req.body || {};
-    const row = await db.updateTemplate(req.params.id, {
-      templateName: template_name ? String(template_name).trim() : null,
-      languageCode: language_code ? String(language_code).trim() : null,
-    });
-    if (!row) return res.status(404).json({ error: 'Not found' });
-    res.json({ success: true, template: row });
-  } catch (err) {
-    console.error('ADMIN /templates update error:', err);
-    res.status(500).json({ error: 'Update failed' });
-  }
-});
-
-app.delete('/admin/templates/:id', requireAdminAuth, async (req, res) => {
-  try {
-    const ok = await db.deleteTemplate(req.params.id);
-    if (!ok) return res.status(404).json({ error: 'Not found' });
-    res.json({ success: true });
-  } catch (err) {
-    console.error('ADMIN /templates delete error:', err);
-    res.status(500).json({ error: 'Delete failed' });
-  }
-});
-
 // ─── Admin: Referral tracking ───────────────────────────────────────────────
 
-app.get('/admin/referrals', (req, res) => {
-  if (!isAdminAuthed(req)) return res.send(ADMIN_LOGIN_HTML);
+app.get('/admin/referrals', async (req, res) => {
+  if (!(await isAdminAuthed(req))) return res.send(ADMIN_LOGIN_HTML);
   res.send(ADMIN_REFERRALS_HTML);
 });
 
@@ -1940,6 +1856,9 @@ tr:hover{background:#fafbfc}
 .trigger-tag{display:inline-block;padding:2px 6px;border-radius:3px;font-size:11px;font-weight:600}
 .trigger-user_whatsapp{background:#dcf8c6;color:#1b5e20}
 .trigger-admin_dashboard{background:#fce4ec;color:#880e4f}
+.trigger-user_web{background:#e3f2fd;color:#0d47a1}
+.chan{display:inline-block;padding:1px 5px;border-radius:3px;font-size:10px;font-weight:700;vertical-align:middle}
+.chan-web{background:#e3f2fd;color:#0d47a1}.chan-wa{background:#dcf8c6;color:#1b5e20}
 .toast{position:fixed;bottom:24px;right:24px;background:#1F3864;color:white;padding:12px 20px;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,0.2);font-size:14px;z-index:300;display:none}
 .toast.show{display:block}
 .toast.error{background:#c62828}
@@ -1975,7 +1894,6 @@ tr:hover{background:#fafbfc}
 <details class="adm-menu" style="position:relative">
 <summary class="logout" style="list-style:none;cursor:pointer;display:inline-block;user-select:none">Settings ▾</summary>
 <div style="position:absolute;right:0;top:calc(100% + 6px);background:white;border:1px solid #e0e4ec;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,0.08);min-width:200px;z-index:50;overflow:hidden">
-<a href="/admin/templates" style="display:block;padding:10px 14px;text-decoration:none;color:#1F3864;font-size:13px;font-weight:600;border-bottom:1px solid #f0f2f5">WhatsApp Templates</a>
 <a href="/admin/referrals" style="display:block;padding:10px 14px;text-decoration:none;color:#1F3864;font-size:13px;font-weight:600">Referral Tracking</a>
 </div>
 </details>
@@ -2120,7 +2038,7 @@ async function loadData(){
         :'<span style="color:#999;font-size:12px">—</span>';
       return '<tr>'+
         '<td>'+esc(String(row.user_id).slice(0,8))+'...</td>'+
-        '<td>'+esc(row.phone_number)+'</td>'+
+        '<td>'+userCell(row)+'</td>'+
         '<td><button class="view-btn" data-phone="'+esc(row.phone_number)+'">View Chat</button></td>'+
         '<td>'+fmtIST(row.last_message_timestamp)+'</td>'+
         '<td><span class="state state-'+state+'">'+state+'</span></td>'+
@@ -2261,8 +2179,17 @@ async function openResumePreview(id,conversationId,phone){
   }
 }
 
+function userCell(row){
+  if(row.channel!=='web')return esc(row.phone_number)+' <span class="chan chan-wa">WhatsApp</span>';
+  const bits=[];
+  if(row.contact_phone)bits.push(esc(row.contact_phone));
+  if(row.contact_email)bits.push(esc(row.contact_email));
+  const who=bits.length?bits.join('<br>'):'<span style="color:#999">Guest (not paid yet)</span>';
+  return who+' <span class="chan chan-web">Web</span><div style="color:#aaa;font-size:11px">'+esc(row.phone_number)+'</div>';
+}
+
 async function sendResume(id,phone,btn){
-  if(!confirm('Send this resume via WhatsApp to '+phone+'?'))return;
+  if(!confirm("Send this resume to the user's web chat (and email, if we have it)?"))return;
   const original=btn.textContent;
   btn.disabled=true;
   btn.textContent='Sending...';
@@ -2279,7 +2206,7 @@ async function sendResume(id,phone,btn){
       btn.disabled=false;
       btn.textContent=original;
     }else{
-      showToast('Resume sent to '+phone);
+      showToast('Resume sent ('+(data.message_type||'web chat').replace('+',' + ').replace('_',' ')+')');
       btn.textContent='Sent ✓';
     }
   }catch(e){
@@ -2345,167 +2272,6 @@ document.getElementById('logoutBtn').addEventListener('click',async()=>{
 });
 
 loadData();
-</script>
-</body></html>`;
-
-const ADMIN_TEMPLATES_HTML = `<!DOCTYPE html><html><head><title>Templates - ResumeWala Admin</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:Arial,sans-serif;background:#f0f2f5;color:#222;padding:20px}
-h1{color:#1F3864;font-size:24px;margin-bottom:6px}
-.crumbs{font-size:13px;color:#666;margin-bottom:16px}
-.crumbs a{color:#1F3864;text-decoration:none}
-.crumbs a:hover{text-decoration:underline}
-.header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
-.btn{background:#1F3864;color:white;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px;text-decoration:none;display:inline-block}
-.btn:hover{background:#2a4a7a}
-.btn.muted{background:#eee;color:#333}
-.btn.muted:hover{background:#ddd}
-.btn.danger{background:#c62828}
-.btn.danger:hover{background:#a01d1d}
-.btn.green{background:#2e7d32}
-.btn.green:hover{background:#1b5e20}
-.card{background:white;border-radius:8px;box-shadow:0 1px 6px rgba(0,0,0,0.06);padding:16px;margin-bottom:16px}
-table{width:100%;border-collapse:collapse}
-th,td{padding:10px 12px;text-align:left;font-size:13px;border-bottom:1px solid #eee;vertical-align:middle}
-th{background:#f8f9fa;color:#555;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:0.3px}
-tr:hover{background:#fafbfc}
-.empty{padding:30px;text-align:center;color:#888}
-.loading{padding:30px;text-align:center;color:#888}
-.toolbar{display:flex;gap:8px;margin-bottom:12px}
-.form-row{display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin-bottom:8px}
-.form-row .field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:160px}
-.form-row label{font-size:12px;color:#666;font-weight:600}
-.form-row input{padding:8px;border:1px solid #ddd;border-radius:6px;font-size:14px}
-.toast{position:fixed;bottom:24px;right:24px;background:#1F3864;color:white;padding:12px 20px;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,0.2);font-size:14px;z-index:300;display:none}
-.toast.show{display:block}
-.toast.error{background:#c62828}
-.key-badge{display:inline-block;background:#e7f3ff;color:#0c63e4;padding:3px 8px;border-radius:4px;font-family:Menlo,Consolas,monospace;font-size:12px;font-weight:600}
-.row-edit input{padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:13px;width:100%}
-.note{font-size:12px;color:#666;margin-top:8px;line-height:1.5}
-</style></head>
-<body>
-<div class="crumbs"><a href="/admin">&larr; Admin Dashboard</a> &middot; Settings &middot; Templates</div>
-<div class="header"><h1>WhatsApp Templates</h1></div>
-
-<div class="card">
-<h3 style="font-size:14px;color:#1F3864;margin-bottom:8px">Add Template</h3>
-<div class="form-row">
-<div class="field"><label>Template Key</label><input id="newKey" placeholder="e.g. resume_delivery"></div>
-<div class="field"><label>Template Name</label><input id="newName" placeholder="e.g. final_resume_links_post_payment"></div>
-<div class="field" style="max-width:120px"><label>Language</label><input id="newLang" placeholder="en" value="en"></div>
-<div class="field" style="flex:0"><label>&nbsp;</label><button class="btn green" id="addBtn">Add</button></div>
-</div>
-<div class="note">The system uses <span class="key-badge">resume_delivery</span> as the lookup key when sending resumes outside the 24-hour window. Editing the template name swaps the live template without redeploying.</div>
-</div>
-
-<div class="card">
-<table id="tbl">
-<thead><tr><th>Template Key</th><th>Template Name</th><th>Language</th><th style="width:200px;text-align:right">Actions</th></tr></thead>
-<tbody id="tbody"><tr><td colspan="4" class="loading">Loading...</td></tr></tbody>
-</table>
-</div>
-
-<div class="toast" id="toast"></div>
-
-<script>
-function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.className='toast show'+(isErr?' error':'');setTimeout(()=>{t.className='toast'+(isErr?' error':'');},3500);}
-
-async function loadList(){
-  const tbody=document.getElementById('tbody');
-  tbody.innerHTML='<tr><td colspan="4" class="loading">Loading...</td></tr>';
-  try{
-    const r=await fetch('/admin/templates/list');
-    if(r.status===401){window.location.href='/admin';return;}
-    const data=await r.json();
-    if(!data.templates||data.templates.length===0){
-      tbody.innerHTML='<tr><td colspan="4" class="empty">No templates configured</td></tr>';
-      return;
-    }
-    tbody.innerHTML=data.templates.map(t=>(
-      '<tr data-id="'+esc(t.id)+'">'+
-        '<td><span class="key-badge">'+esc(t.template_key)+'</span></td>'+
-        '<td class="cell-name">'+esc(t.template_name)+'</td>'+
-        '<td class="cell-lang">'+esc(t.language_code)+'</td>'+
-        '<td style="text-align:right">'+
-          '<button class="btn muted edit-btn">Edit</button> '+
-          '<button class="btn danger del-btn">Delete</button>'+
-        '</td>'+
-      '</tr>'
-    )).join('');
-    document.querySelectorAll('.edit-btn').forEach(b=>b.addEventListener('click',e=>startEdit(e.target.closest('tr'))));
-    document.querySelectorAll('.del-btn').forEach(b=>b.addEventListener('click',e=>doDelete(e.target.closest('tr'))));
-  }catch(e){
-    tbody.innerHTML='<tr><td colspan="4" class="empty">Error loading templates</td></tr>';
-  }
-}
-
-function startEdit(tr){
-  const id=tr.dataset.id;
-  const nameCell=tr.querySelector('.cell-name');
-  const langCell=tr.querySelector('.cell-lang');
-  const currentName=nameCell.textContent;
-  const currentLang=langCell.textContent;
-  nameCell.innerHTML='<div class="row-edit"><input class="ed-name" value="'+esc(currentName)+'"></div>';
-  langCell.innerHTML='<div class="row-edit"><input class="ed-lang" value="'+esc(currentLang)+'" style="max-width:80px"></div>';
-  const actions=tr.querySelector('td:last-child');
-  actions.innerHTML='<button class="btn green save-btn">Save</button> <button class="btn muted cancel-btn">Cancel</button>';
-  actions.querySelector('.save-btn').addEventListener('click',async()=>{
-    const newName=tr.querySelector('.ed-name').value.trim();
-    const newLang=tr.querySelector('.ed-lang').value.trim();
-    if(!newName||!newLang){showToast('Name and language required',true);return;}
-    try{
-      const r=await fetch('/admin/templates/'+encodeURIComponent(id),{
-        method:'PATCH',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({template_name:newName,language_code:newLang}),
-      });
-      const data=await r.json();
-      if(!r.ok){showToast(data.error||'Update failed',true);return;}
-      showToast('Template updated');
-      loadList();
-    }catch(e){showToast('Network error',true);}
-  });
-  actions.querySelector('.cancel-btn').addEventListener('click',loadList);
-}
-
-async function doDelete(tr){
-  const id=tr.dataset.id;
-  const key=tr.querySelector('.key-badge').textContent;
-  if(!confirm('Delete template "'+key+'"? This cannot be undone.'))return;
-  try{
-    const r=await fetch('/admin/templates/'+encodeURIComponent(id),{method:'DELETE'});
-    const data=await r.json();
-    if(!r.ok){showToast(data.error||'Delete failed',true);return;}
-    showToast('Template deleted');
-    loadList();
-  }catch(e){showToast('Network error',true);}
-}
-
-document.getElementById('addBtn').addEventListener('click',async()=>{
-  const key=document.getElementById('newKey').value.trim();
-  const name=document.getElementById('newName').value.trim();
-  const lang=document.getElementById('newLang').value.trim()||'en';
-  if(!key||!name){showToast('Key and name required',true);return;}
-  try{
-    const r=await fetch('/admin/templates',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({template_key:key,template_name:name,language_code:lang}),
-    });
-    const data=await r.json();
-    if(!r.ok){showToast(data.error||'Add failed',true);return;}
-    document.getElementById('newKey').value='';
-    document.getElementById('newName').value='';
-    document.getElementById('newLang').value='en';
-    showToast('Template added');
-    loadList();
-  }catch(e){showToast('Network error',true);}
-});
-
-loadList();
 </script>
 </body></html>`;
 
@@ -2817,7 +2583,7 @@ async function openTaggedModal(refId){
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Failed');
     if (!data.rows.length) {
-      document.getElementById('taggedBody').innerHTML = '<div class="empty"><strong>No tagged users</strong>Nobody has clicked this referral link and sent the prefilled WhatsApp message yet.</div>';
+      document.getElementById('taggedBody').innerHTML = '<div class="empty"><strong>No tagged users</strong>Nobody has opened this referral link and started a chat yet.</div>';
       return;
     }
     let html = '<table><thead><tr><th>Phone</th><th>Tagged</th><th style="text-align:center">Successful Payments</th></tr></thead><tbody>';
@@ -2892,26 +2658,69 @@ const FOLLOWUP_STAGE_3 =
   'Send it whenever you\'re ready and I’ll take care of the rest 💪\n\n' +
   'Let’s finish your resume 🚀';
 
-function buildStage2Message(paymentLink) {
+function buildStage2Message() {
   return (
     'Hey again 👋\n\n' +
     'I noticed you started creating your resume but haven’t completed the payment yet.\n\n' +
     'It’s just ₹49 today — about the price of an evening snack ☕️\n' +
     'But this small step could help you land your next job opportunity.\n\n' +
     'Your resume is almost ready to be built.\n\n' +
-    'Complete the payment here and we’ll continue right away:\n\n' +
-    paymentLink + '\n\n' +
+    'Complete the payment below and we’ll continue right away.\n\n' +
     'Invest ₹49 in your career today — I promise the resume you get will be worth it 🚀'
   );
 }
+
+// WhatsApp follow-ups can't be sent on the web, so there are two replacements:
+// 1. "Welcome back" nudge: when someone reopens the chat after an hour or
+//    more mid-way, the stage message is shown in the chat (once per 24h).
+// 2. Email at 6 PM IST to web users who gave an email at payment (needs
+//    RESEND_API_KEY). Uses the same stages and the same once-per-24h claim.
+
+async function sendReturnNudgeIfDue(user) {
+  const due = await db.getReturnNudgeStage(user.id);
+  if (!due) return;
+  if (due.stage === 2 && !RAZORPAY_ENABLED) return;
+  const claimed = await db.markFollowupSent(user.id);
+  if (!claimed) return;
+
+  const userKey = user.phone_number;
+  if (due.stage === 1) {
+    await sendToUser(userKey, FOLLOWUP_STAGE_1);
+  } else if (due.stage === 2) {
+    await sendToUser(userKey, buildStage2Message());
+    await sendPaymentCard(userKey, due.request_id);
+  } else {
+    await sendToUser(userKey, FOLLOWUP_STAGE_3);
+  }
+  const logPayload = {
+    event: 'return_nudge_shown',
+    conversation_id: due.request_id,
+    phone_number: userKey,
+    dropoff_stage: due.stage,
+    timestamp: new Date().toISOString(),
+  };
+  await db.addMessage(due.request_id, 'system', JSON.stringify(logPayload), 'dropoff_followup').catch(() => {});
+  console.log('[FOLLOWUP NUDGE]', logPayload);
+}
+
+const EMAIL_SUBJECTS = {
+  1: 'Your resume is waiting — let’s finish it',
+  2: 'Your resume is almost ready (₹49 today)',
+  3: 'Thanks for paying — one quick step left on your resume',
+};
 
 async function runDropoffFollowups() {
   const startedAt = new Date();
   console.log('[FOLLOWUP CRON] Started at', startedAt.toISOString());
 
+  if (!email.isEnabled()) {
+    console.log('[FOLLOWUP CRON] Email not configured (RESEND_API_KEY / EMAIL_FROM) — nothing to send');
+    return { started_at: startedAt.toISOString(), sent: 0, skipped: 0, errors: 0, note: 'Email is not set up, so no follow-ups were sent. In-chat welcome-back nudges still work.' };
+  }
+
   let candidates;
   try {
-    candidates = await db.getDropoffCandidates(MAX_FOLLOWUPS_PER_DAY);
+    candidates = await db.getEmailFollowupCandidates(MAX_FOLLOWUPS_PER_DAY);
   } catch (err) {
     console.error('[FOLLOWUP CRON] Candidate query failed:', err);
     return { started_at: startedAt, sent: 0, skipped: 0, errors: 1, error: err.message };
@@ -2925,13 +2734,9 @@ async function runDropoffFollowups() {
   const stageCounts = { 1: 0, 2: 0, 3: 0 };
 
   for (const c of candidates) {
-    if (sent >= MAX_FOLLOWUPS_PER_DAY) {
-      console.log('[FOLLOWUP CRON] Daily limit reached, stopping');
-      break;
-    }
+    if (sent >= MAX_FOLLOWUPS_PER_DAY) break;
+    if (c.dropoff_stage === 2 && !RAZORPAY_ENABLED) { skipped += 1; continue; }
 
-    // Atomic claim — guarantees one follow-up per user per 24h even with
-    // concurrent workers or manual triggers
     let claimed;
     try {
       claimed = await db.markFollowupSent(c.user_id);
@@ -2940,53 +2745,25 @@ async function runDropoffFollowups() {
       errors += 1;
       continue;
     }
-    if (!claimed) {
-      skipped += 1;
-      continue;
-    }
+    if (!claimed) { skipped += 1; continue; }
 
     try {
-      let body;
-      let paymentLinkGenerated = false;
-
-      if (c.dropoff_stage === 1) {
-        body = FOLLOWUP_STAGE_1;
-      } else if (c.dropoff_stage === 2) {
-        if (!RAZORPAY_ENABLED) {
-          console.warn('[FOLLOWUP CRON] Razorpay disabled — skipping stage 2 for', c.phone_number);
-          skipped += 1;
-          continue;
-        }
-        const link = await createPaymentLink(c.phone_number, { id: c.request_id });
-        if (!link || link.startsWith('Could not') || link.startsWith('Payment is not')) {
-          console.error('[FOLLOWUP CRON] Payment link error for', c.phone_number, '→', link);
-          errors += 1;
-          continue;
-        }
-        body = buildStage2Message(link);
-        paymentLinkGenerated = true;
-      } else if (c.dropoff_stage === 3) {
-        body = FOLLOWUP_STAGE_3;
-      } else {
-        skipped += 1;
-        continue;
-      }
-
-      await sendWhatsApp(c.phone_number, body);
+      const body = c.dropoff_stage === 1 ? FOLLOWUP_STAGE_1
+        : c.dropoff_stage === 2 ? buildStage2Message()
+        : FOLLOWUP_STAGE_3;
+      const continueUrl = `${BASE_URL()}/chat/continue?t=${encodeURIComponent(c.web_token)}`;
+      const ok = await email.sendFollowupEmail(c.email, EMAIL_SUBJECTS[c.dropoff_stage], body, continueUrl);
+      if (!ok) { errors += 1; continue; }
 
       const logPayload = {
         event: 'dropoff_followup_sent',
+        channel: 'email',
         conversation_id: c.request_id,
         phone_number: c.phone_number,
         dropoff_stage: c.dropoff_stage,
         timestamp: new Date().toISOString(),
-        payment_link_generated: paymentLinkGenerated,
       };
-      try {
-        await db.addMessage(c.request_id, 'system', JSON.stringify(logPayload), 'dropoff_followup');
-      } catch (logErr) {
-        console.error('[FOLLOWUP CRON] Log error (non-fatal):', logErr.message);
-      }
+      await db.addMessage(c.request_id, 'system', JSON.stringify(logPayload), 'dropoff_followup').catch(() => {});
       console.log('[FOLLOWUP SENT]', logPayload);
       sent += 1;
       stageCounts[c.dropoff_stage] = (stageCounts[c.dropoff_stage] || 0) + 1;
@@ -3043,8 +2820,8 @@ app.post('/admin/run-followups', requireAdminAuth, async (req, res) => {
 
 // ─── LinkedIn Profile Discovery (testing tool) ─────────────────────────────
 
-app.get('/linkedin-test', (req, res) => {
-  if (!isAdminAuthed(req)) {
+app.get('/linkedin-test', async (req, res) => {
+  if (!(await isAdminAuthed(req))) {
     return res.send(`<!DOCTYPE html><html><head><title>LinkedIn Profile Discovery — ResumeWala</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f5f7fa;display:flex;justify-content:center;align-items:center;min-height:100vh}
@@ -3436,75 +3213,254 @@ Return this exact JSON structure (use empty string or empty array if not found):
   }
 });
 
-// Razorpay webhook
-if (RAZORPAY_ENABLED) {
-  app.post('/razorpay-webhook', async (req, res) => {
-    try {
-      const event = req.body.event;
-      let notes, paymentLinkId, paymentId;
+// ─── Payments: Razorpay Checkout inside the chat ─────────────────────────────
+// The server creates an order; the chat page opens Razorpay Checkout; the
+// browser sends back the signed result, which is checked with the key secret.
+// The webhook (signature-checked) is the backup if the browser drops off.
+// Both paths go through completePayment, which only runs once per order.
 
-      if (event === 'payment_link.paid') {
-        const plEntity = req.body.payload?.payment_link?.entity || {};
-        const pyEntity = req.body.payload?.payment?.entity || {};
-        notes = plEntity.notes || pyEntity.notes || {};
-        paymentLinkId = plEntity.id;
-        paymentId = pyEntity.id;
-      } else if (event === 'payment.captured') {
-        const pyEntity = req.body.payload?.payment?.entity || {};
-        notes = pyEntity.notes || {};
-        paymentId = pyEntity.id;
-        paymentLinkId = pyEntity.payment_link_id;
-      } else {
-        return res.json({ status: 'ok' });
-      }
-
-      const resumeRequestId = notes?.resume_request_id;
-      const phone = notes?.phone;
-
-      if (resumeRequestId && phone) {
-        // Update payment record
-        if (paymentLinkId) {
-          await db.updatePaymentByLinkId(paymentLinkId, paymentId || '', 'paid').catch(console.error);
-        }
-
-        // Avoid double-processing
-        const reqCheck = await db.pool.query('SELECT status FROM resume_requests WHERE id = $1', [resumeRequestId]);
-        const currentStatus = reqCheck.rows[0]?.status;
-        if (currentStatus === 'completed' || currentStatus === 'resume_generated' || currentStatus === 'generating' || currentStatus === 'payment_completed') {
-          return res.json({ status: 'ok' });
-        }
-
-        await db.updateResumeRequestStatus(resumeRequestId, 'payment_completed');
-        await db.addMessage(resumeRequestId, 'system', 'payment_completed', 'system');
-        console.log('Payment verified:', paymentId);
-
-        // Credit referrer for this payment (every payment counts; same
-        // resume_transaction_id can't double-credit due to unique index).
-        try {
-          const conv = await referral.recordConversion(phone, resumeRequestId);
-          if (conv && conv.credited) console.log('[REFERRAL] Credited:', phone, '->', conv.referral_id);
-          else if (conv) console.log('[REFERRAL] Conversion seen but not credited (dup txn):', phone);
-        } catch (err) {
-          console.error('[REFERRAL] conversion error (non-fatal):', err);
-        }
-
-        // Message 1: Payment confirmation (sent immediately)
-        await sendWhatsApp(phone, 'Awesome! Payment received 🎉\n\nLet\'s get back to building your resume.').catch(console.error);
-
-        // Message 2: Continue conversation (Claude generates dynamic follow-up)
-        await db.addMessage(resumeRequestId, 'incoming', 'Payment received. Continue collecting details.');
-        const postPaymentReply = await askClaudeRaw(resumeRequestId);
-        await sendWhatsApp(phone, postPaymentReply).catch(console.error);
-      }
-
-      res.json({ status: 'ok' });
-    } catch (err) {
-      console.error('Razorpay webhook error:', err);
-      res.json({ status: 'ok' });
-    }
-  });
+function hmacHex(secret, payload) {
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
 }
 
+function safeEqualHex(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function normalizePhone(contact) {
+  const digits = String(contact || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return '91' + digits;
+  return digits;
+}
+
+async function getRequestOwner(resumeRequestId) {
+  const r = await db.pool.query(
+    `SELECT rr.id, rr.status, u.* , u.id AS user_id
+     FROM resume_requests rr JOIN users u ON u.id = rr.user_id
+     WHERE rr.id = $1`,
+    [resumeRequestId]
+  );
+  return r.rows[0] || null;
+}
+
+// Server-side Purchase event (Meta Conversions API). Same event_id as the
+// browser pixel so Meta counts it once. Only runs when META_CAPI_TOKEN is set.
+async function sendMetaPurchase({ paymentId, owner, contact, emailAddr, meta }) {
+  const token = process.env.META_CAPI_TOKEN;
+  if (!token) return;
+  try {
+    const userData = {
+      external_id: [sha256(owner.phone_number)],
+    };
+    const phone = normalizePhone(contact);
+    if (phone) userData.ph = [sha256(phone)];
+    if (emailAddr) userData.em = [sha256(String(emailAddr).trim().toLowerCase())];
+    if (meta?.fbp) userData.fbp = meta.fbp;
+    if (meta?.fbc) userData.fbc = meta.fbc;
+    if (meta?.ip) userData.client_ip_address = meta.ip;
+    if (meta?.ua) userData.client_user_agent = meta.ua;
+
+    const event = {
+      event_name: 'Purchase',
+      event_time: Math.floor(Date.now() / 1000),
+      event_id: paymentId,
+      action_source: 'website',
+      event_source_url: (meta?.url || `${BASE_URL()}/chat`),
+      user_data: userData,
+      custom_data: { value: PAYMENT_AMOUNT / 100, currency: 'INR' },
+    };
+    const body = { data: [event] };
+    if (process.env.META_TEST_EVENT_CODE) body.test_event_code = process.env.META_TEST_EVENT_CODE;
+    await axios.post(
+      `https://graph.facebook.com/v21.0/${META_PIXEL_ID}/events`,
+      body,
+      { params: { access_token: token }, timeout: 10000 }
+    );
+    console.log('[META CAPI] Purchase sent for', paymentId);
+  } catch (err) {
+    console.error('[META CAPI] Purchase error (non-fatal):', err.response?.data || err.message);
+  }
+}
+
+// Runs once per paid order, from either the browser check or the webhook
+async function completePayment(orderId, paymentId, paymentEntity, source) {
+  const payment = await db.markOrderPaid(orderId, paymentId);
+  if (!payment) return { already: true }; // the other path got here first
+
+  const resumeRequestId = payment.resume_request_id;
+  const owner = await getRequestOwner(resumeRequestId);
+  if (!owner) {
+    console.error('[PAYMENT] Paid order has no request owner:', orderId);
+    return { ok: true };
+  }
+  const userKey = owner.phone_number;
+  console.log('Payment verified:', paymentId, 'via', source);
+
+  // Contact details from Razorpay (phone + email typed in Checkout)
+  let entity = paymentEntity;
+  if (!entity && razorpay) {
+    try { entity = await razorpay.payments.fetch(paymentId); } catch (err) {
+      console.error('[PAYMENT] fetch payment details error (non-fatal):', err.message);
+    }
+  }
+  const contact = entity?.contact || '';
+  const emailAddr = entity?.email || '';
+  if (contact || emailAddr) {
+    await db.updateUserContact(userKey, { contactPhone: contact || null, email: emailAddr || null }).catch(err =>
+      console.error('[PAYMENT] save contact error (non-fatal):', err.message));
+  }
+
+  sendMetaPurchase({ paymentId, owner, contact, emailAddr, meta: payment.meta }).catch(() => {});
+
+  // Avoid double-processing a request that already moved on
+  if (['completed', 'resume_generated', 'generating', 'payment_completed'].includes(owner.status)) {
+    return { ok: true };
+  }
+
+  await db.updateResumeRequestStatus(resumeRequestId, 'payment_completed');
+  await db.addMessage(resumeRequestId, 'system', 'payment_completed', 'system');
+
+  // Credit referrer for this payment (unique index stops double credit)
+  try {
+    const conv = await referral.recordConversion(userKey, resumeRequestId);
+    if (conv && conv.credited) console.log('[REFERRAL] Credited:', userKey, '->', conv.referral_id);
+    else if (conv) console.log('[REFERRAL] Conversion seen but not credited (dup txn):', userKey);
+  } catch (err) {
+    console.error('[REFERRAL] conversion error (non-fatal):', err);
+  }
+
+  // Message 1: confirmation; Message 2: Claude continues the conversation
+  await sendToUser(userKey, 'Awesome! Payment received 🎉\n\nLet\'s get back to building your resume.', 'text', { payment_confirmed: true, payment_id: paymentId });
+  runForUser(userKey, 'POST-PAYMENT', async () => {
+    await db.addMessage(resumeRequestId, 'incoming', 'Payment received. Continue collecting details.');
+    const postPaymentReply = await askClaudeRaw(resumeRequestId);
+    await sendReplyChunks(userKey, postPaymentReply);
+  });
+  return { ok: true };
+}
+
+app.post('/api/payment/order', async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    if (!RAZORPAY_ENABLED) return res.status(400).json({ error: 'Payments are not set up yet.' });
+
+    const resumeRequestId = String(req.body?.resume_request_id || '');
+    const owner = resumeRequestId ? await getRequestOwner(resumeRequestId) : null;
+    if (!owner || owner.user_id !== user.id) return res.status(404).json({ error: 'This payment is no longer valid.' });
+    if (owner.status !== 'payment_pending') {
+      return res.status(409).json({ error: 'This step is already done.', status: owner.status });
+    }
+
+    const order = await razorpay.orders.create({
+      amount: PAYMENT_AMOUNT,
+      currency: 'INR',
+      receipt: 'rr_' + resumeRequestId.replace(/-/g, '').slice(0, 30),
+      notes: { resume_request_id: resumeRequestId, user_key: user.phone_number },
+    });
+
+    const clip = (v, n) => (typeof v === 'string' ? v.slice(0, n) : undefined);
+    await db.createOrderPayment(resumeRequestId, order.id, PAYMENT_AMOUNT, {
+      fbp: clip(req.body?.fbp, 200),
+      fbc: clip(req.body?.fbc, 300),
+      url: clip(req.body?.url, 500),
+      ua: clip(req.headers['user-agent'], 400),
+      ip: clientIp(req),
+    });
+    await db.addMessage(resumeRequestId, 'system', 'payment_checkout_opened', 'system');
+
+    res.json({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      order_id: order.id,
+      amount: PAYMENT_AMOUNT,
+      currency: 'INR',
+      name: 'ResumeWala',
+      description: 'Professional Resume (PDF + Word)',
+      prefill: {
+        contact: user.contact_phone || '',
+        email: user.email || '',
+      },
+    });
+  } catch (err) {
+    console.error('/api/payment/order error:', err);
+    res.status(500).json({ error: 'Could not start the payment. Please try again.' });
+  }
+});
+
+app.post('/api/payment/verify', async (req, res) => {
+  try {
+    const user = await requireWebUser(req, res);
+    if (!user) return;
+    if (!RAZORPAY_ENABLED) return res.status(400).json({ error: 'Payments are not set up yet.' });
+
+    const orderId = String(req.body?.razorpay_order_id || '');
+    const paymentId = String(req.body?.razorpay_payment_id || '');
+    const signature = String(req.body?.razorpay_signature || '');
+    if (!orderId || !paymentId || !signature) return res.status(400).json({ error: 'Missing payment details' });
+
+    const expected = hmacHex(process.env.RAZORPAY_KEY_SECRET, orderId + '|' + paymentId);
+    if (!safeEqualHex(expected, signature)) {
+      console.warn('[PAYMENT] Bad checkout signature for order', orderId);
+      return res.status(400).json({ error: 'We could not confirm this payment. If money was taken, it will be confirmed shortly or refunded.' });
+    }
+
+    const payment = await db.getPaymentByOrderId(orderId);
+    if (!payment) return res.status(404).json({ error: 'Unknown order' });
+    const owner = await getRequestOwner(payment.resume_request_id);
+    if (!owner || owner.user_id !== user.id) return res.status(403).json({ error: 'This payment belongs to another chat.' });
+
+    await completePayment(orderId, paymentId, null, 'checkout');
+    res.json({ ok: true, payment_id: paymentId, value: PAYMENT_AMOUNT / 100, currency: 'INR' });
+  } catch (err) {
+    console.error('/api/payment/verify error:', err);
+    res.status(500).json({ error: 'Could not confirm the payment yet. It will update here shortly.' });
+  }
+});
+
+// Razorpay webhook (backup path). Only signed calls are accepted.
+app.post('/razorpay-webhook', async (req, res) => {
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error('[WEBHOOK] RAZORPAY_WEBHOOK_SECRET is not set — rejecting webhook');
+    return res.status(503).json({ error: 'webhook not configured' });
+  }
+  const signature = req.headers['x-razorpay-signature'];
+  if (!req.rawBody || !signature || !safeEqualHex(hmacHex(secret, req.rawBody), signature)) {
+    console.warn('[WEBHOOK] Invalid Razorpay signature — ignored');
+    return res.status(400).json({ error: 'invalid signature' });
+  }
+
+  try {
+    const event = req.body.event;
+    const pyEntity = req.body.payload?.payment?.entity || {};
+    let orderId = null;
+    if (event === 'payment.captured') orderId = pyEntity.order_id;
+    else if (event === 'order.paid') orderId = req.body.payload?.order?.entity?.id || pyEntity.order_id;
+    else if (event === 'payment_link.paid') {
+      // Old WhatsApp payment links: record the payment only
+      const plId = req.body.payload?.payment_link?.entity?.id;
+      if (plId) await db.updatePaymentByLinkId(plId, pyEntity.id || '', 'paid').catch(console.error);
+      console.log('[WEBHOOK] Old payment link paid:', plId);
+      return res.json({ status: 'ok' });
+    }
+
+    if (orderId && pyEntity.id) {
+      const known = await db.getPaymentByOrderId(orderId);
+      if (known) await completePayment(orderId, pyEntity.id, pyEntity, 'webhook');
+    }
+    res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('Razorpay webhook error:', err);
+    res.status(500).json({ status: 'error' }); // Razorpay retries
+  }
+});
 
 // ─── Message handler (AI-driven) ─────────────────────────────────────────────
 
@@ -3521,7 +3477,7 @@ async function handleMessage(from, user, incomingMsg) {
     }
     const freshReq = await db.createResumeRequest(user.id, 'create');
     await db.updateResumeRequestStatus(freshReq.id, 'collecting_data');
-    await sendWhatsApp(from,
+    await sendToUser(from,
       'Conversation reset successfully ✅\n\n' +
       'Starting a fresh session now.\n\n' +
       'You can begin again by telling me:\n' +
@@ -3586,14 +3542,15 @@ async function handleActiveSession(from, user, resumeReq, incomingMsg) {
     if (claudeReply.includes('SEND_PAYMENT')) {
       // Send any acknowledgment text Claude wrote before the trigger
       const preText = claudeReply.replace(/SEND_PAYMENT/g, '').trim();
-      if (preText) await sendWhatsApp(from, preText);
+      if (preText) await sendToUser(from, preText);
 
       await db.updateResumeRequestStatus(resumeReq.id, 'payment_pending');
       if (RAZORPAY_ENABLED) {
-        const paymentUrl = await createPaymentLink(from, resumeReq);
-        await sendWhatsApp(from, 'Btw — we\'re running a *50% off* deal right now 🎉\n\nThe full resume package is usually ₹99, but today it\'s just *₹49*.\n\nHonestly I\'d grab it — this won\'t last long.');
-        await sendWhatsApp(from, paymentUrl);
-        return 'Just complete this quick step and we\'ll continue building your resume right after 🚀';
+        await db.addMessage(resumeReq.id, 'system', 'payment_card_sent', 'system');
+        await sendToUser(from, 'Btw — we\'re running a *50% off* deal right now 🎉\n\nThe full resume package is usually ₹99, but today it\'s just *₹49*.\n\nHonestly I\'d grab it — this won\'t last long.');
+        await sendToUser(from, 'Just complete this quick step and we\'ll continue building your resume right after 🚀');
+        await sendPaymentCard(from, resumeReq.id);
+        return '';
       }
       // Free mode — skip payment, go straight to post-payment collecting
       await db.updateResumeRequestStatus(resumeReq.id, 'payment_completed');
@@ -3607,7 +3564,9 @@ async function handleActiveSession(from, user, resumeReq, incomingMsg) {
   if (status === 'payment_pending') {
     // Politely redirect to payment
     if (RAZORPAY_ENABLED) {
-      return 'I\'ve got your details saved 🙂\n\nJust complete the quick ₹49 step and we\'ll jump right back into building your resume.';
+      await sendToUser(from, 'I\'ve got your details saved 🙂\n\nJust complete the quick ₹49 step and we\'ll jump right back into building your resume.');
+      await sendPaymentCard(from, resumeReq.id);
+      return '';
     }
     // Free mode fallback
     await db.updateResumeRequestStatus(resumeReq.id, 'payment_completed');
@@ -3621,7 +3580,7 @@ async function handleActiveSession(from, user, resumeReq, incomingMsg) {
 
     if (claudeReply.includes('GENERATE_RESUME')) {
       const preText = claudeReply.replace(/GENERATE_RESUME/g, '').trim();
-      if (preText) await sendWhatsApp(from, preText);
+      if (preText) await sendToUser(from, preText);
       return await startDirectResumeGeneration(from, user, resumeReq);
     }
 
@@ -3660,11 +3619,12 @@ async function startDirectResumeGeneration(from, user, resumeReq) {
   await db.incrementResumeCount(user.id);
 
   // Send loader messages, then generate directly (no preview step)
+  busyUsers.add(from); // chat shows "typing…" until the files are ready
   processFullResume(from, resumeReq.id).catch(err => {
     console.error('Resume generation error:', err);
     db.updateResumeRequestStatus(resumeReq.id, 'payment_completed').catch(console.error);
-    sendWhatsApp(from, 'Oops, something went wrong. Just say "generate" and I\'ll try again.').catch(console.error);
-  });
+    sendToUser(from, 'Oops, something went wrong. Just say "generate" and I\'ll try again.').catch(console.error);
+  }).finally(() => busyUsers.delete(from));
 
   return 'Alright — putting your resume together now ✨\n\nThis will take a moment. I\'ll send it as soon as it\'s ready.';
 }
@@ -3677,29 +3637,28 @@ async function processResumePreview(from, resumeRequestId) {
 
   if (!data || !data.name) {
     await db.updateResumeRequestStatus(resumeRequestId, 'collecting_data');
-    await sendWhatsApp(from, 'I don\'t have enough information yet. Let\'s continue.\n\nWhat is your full name?');
+    await sendToUser(from, 'I don\'t have enough information yet. Let\'s continue.\n\nWhat is your full name?');
     return;
   }
 
   await db.updateResumeRequestStatus(resumeRequestId, 'preview_ready');
 
   // Send loader messages while generating preview
-  await sendWhatsApp(from, 'Generating your resume preview...');
+  await sendToUser(from, 'Generating your resume preview...');
   await new Promise(r => setTimeout(r, 2000));
-  await sendWhatsApp(from, 'Formatting the resume layout...');
+  await sendToUser(from, 'Formatting the resume layout...');
   await new Promise(r => setTimeout(r, 2000));
-  await sendWhatsApp(from, 'Preparing your preview document...');
+  await sendToUser(from, 'Preparing your preview document...');
 
   // Generate redacted preview PDF
   const redactedData = redactResumeData(data);
   const previewPdfPath = await generatePdf(redactedData);
   const PREVIEW_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
-  const previewToken = storeTempFile(previewPdfPath, 'ResumeWala-Preview.pdf', PREVIEW_EXPIRY_MS);
-  const baseUrl = (process.env.BASE_URL || '').replace(/\/$/, '');
-  const previewUrl = `${baseUrl}/resume/${previewToken}`;
+  const previewToken = await storeResumeFile(previewPdfPath, 'ResumeWala-Preview.pdf', from, PREVIEW_EXPIRY_MS);
+  const previewUrl = `${BASE_URL()}/resume/${previewToken}`;
 
   // Send preview link
-  await sendWhatsApp(from,
+  await sendToUser(from,
     'Your resume preview is ready.\n\n' +
     'You can view the preview here:\n' + previewUrl + '\n\n' +
     'This preview link will expire in 15 minutes.'
@@ -3707,15 +3666,12 @@ async function processResumePreview(from, resumeRequestId) {
 
   if (RAZORPAY_ENABLED) {
     // Send payment message
-    const paymentUrl = await createPaymentLink(from, { id: resumeRequestId });
-    await sendWhatsApp(from,
-      'Like the preview? Complete the payment to get the full resume:\n\n' +
-      paymentUrl + '\n\n' +
-      'Or reply:\n2 - Edit something\n3 - Start over'
-    );
+    await db.updateResumeRequestStatus(resumeRequestId, 'payment_pending');
+    await sendToUser(from, 'Like the preview? Complete the payment to get the full resume.\n\nOr reply:\n2 - Edit something\n3 - Start over');
+    await sendPaymentCard(from, resumeRequestId);
   } else {
     // Free mode: show preview + download options
-    await sendWhatsApp(from,
+    await sendToUser(from,
       'Reply:\n' +
       '1 - Download full resume\n' +
       '2 - Edit something\n' +
@@ -3734,13 +3690,13 @@ async function processFullResume(from, resumeRequestId) {
     const messages = await db.getConversationMessages(resumeRequestId);
     const resumeSummary = await db.getResumeSummary(resumeRequestId);
     if ((!messages || messages.length === 0) && !resumeSummary) {
-      await sendWhatsApp(from, 'No resume data found. Please start over by typing "menu".');
+      await sendToUser(from, 'No resume data found. Please start over by typing "menu".');
       return;
     }
     // Conversation exists but extraction failed to get a name — retry won't help
     // Use phone number as fallback name so generation can proceed
     if (!data) {
-      await sendWhatsApp(from, 'Could not extract resume details. Please start over by typing "menu".');
+      await sendToUser(from, 'Could not extract resume details. Please start over by typing "menu".');
       return;
     }
     if (!data.name) data.name = 'Your Name';
@@ -3755,11 +3711,10 @@ async function processFullResume(from, resumeRequestId) {
     generatePdf(data),
   ]);
 
-  const docxToken = storeTempFile(docxPath, 'ResumeWala-Resume.docx');
-  const pdfToken = storeTempFile(pdfPath, 'ResumeWala-Resume.pdf');
-  const baseUrl = (process.env.BASE_URL || '').replace(/\/$/, '');
-  const docxUrl = `${baseUrl}/resume/${docxToken}`;
-  const pdfUrl = `${baseUrl}/resume/${pdfToken}`;
+  const docxToken = await storeResumeFile(docxPath, 'ResumeWala-Resume.docx', from);
+  const pdfToken = await storeResumeFile(pdfPath, 'ResumeWala-Resume.pdf', from);
+  const docxUrl = `${BASE_URL()}/resume/${docxToken}`;
+  const pdfUrl = `${BASE_URL()}/resume/${pdfToken}`;
 
   // Store resume URLs in database
   await db.saveResumeUrls(resumeRequestId, pdfUrl, docxUrl);
@@ -3773,7 +3728,7 @@ async function processFullResume(from, resumeRequestId) {
       resumeContent: data,
       pdfUrl,
       docxUrl,
-      triggerSource: 'user_whatsapp',
+      triggerSource: 'user_web',
     });
   } catch (err) {
     console.error('[generated_resumes] log error (non-fatal):', err.message);
@@ -3782,16 +3737,21 @@ async function processFullResume(from, resumeRequestId) {
   await db.updateResumeRequestStatus(resumeRequestId, 'resume_generated');
   console.log('Resume generation completed');
 
-  // Send download links
-  const msg =
-    '✅ *Your resume is ready!*\n\n' +
-    'Here are your files (valid for 24 hours):\n\n' +
-    '📄 *PDF:*\n' + pdfUrl + '\n\n' +
-    '📝 *Word:*\n' + docxUrl + '\n\n' +
-    'Hope this helps you land something great 💪\n\nWant to create another one? Just say *hi*.';
-
-  await sendWhatsApp(from, msg);
+  // Send download buttons (links valid for 24 hours)
+  await sendResumeCard(from, pdfUrl, docxUrl,
+    '✅ *Your resume is ready!*\n\nDownload your files below (valid for 24 hours).');
+  await sendToUser(from, 'Hope this helps you land something great 💪\n\nWant to create another one? Just say *hi*.');
   await db.addMessage(resumeRequestId, 'system', 'resume_links_sent', 'system');
+
+  // Email a copy if we have their email (from payment)
+  try {
+    const owner = await db.getUserByKey(from);
+    if (owner?.email && email.isEnabled()) {
+      await email.sendResumeEmail(owner.email, owner.contact_name, pdfUrl, docxUrl);
+    }
+  } catch (err) {
+    console.error('[EMAIL] resume copy error (non-fatal):', err.message);
+  }
 }
 
 async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
@@ -3816,14 +3776,14 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
     }
   } catch (err) {
     console.error('Text extraction error:', err.message);
-    await sendWhatsApp(from, 'Could not read your file. It may be corrupted. Please try another file.');
+    await sendToUser(from, 'Could not read your file. It may be corrupted. Please try another file.');
     return;
   } finally {
     fs.unlink(tmpPath, () => {});
   }
 
   if (!text.trim()) {
-    await sendWhatsApp(from, 'Your file appears empty or image-based. Please send a text-based PDF or Word file.');
+    await sendToUser(from, 'Your file appears empty or image-based. Please send a text-based PDF or Word file.');
     return;
   }
 
@@ -3837,7 +3797,7 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
   let resumeData = {};
   try {
     const extraction = await anthropic.messages.create({
-      model: 'claude-opus-4-6',
+      model: CHAT_MODEL,
       max_tokens: 3000,
       system: EXTRACT_PROMPT,
       messages: [{ role: 'user', content: 'Extract ALL resume data from this document. Do not miss any information:\n\n' + text.slice(0, 12000) }],
@@ -3845,7 +3805,7 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
     resumeData = parseStructuredText(extraction.content[0].text);
   } catch (err) {
     console.error('Extraction error:', err.message);
-    await sendWhatsApp(from, 'Could not extract data. Type "2" to create a resume manually.');
+    await sendToUser(from, 'Could not extract data. Type "2" to create a resume manually.');
     return;
   }
 
@@ -3859,7 +3819,7 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
 
   // Step 5: Generate AI understanding message (Message 1)
   const understanding = await generateAIUnderstanding(resumeData);
-  await sendWhatsApp(from, understanding);
+  await sendToUser(from, understanding);
 
   // Step 6: Detect missing fields and send questions (Message 2 - separate)
   const missing = detectMissingFields(resumeData);
@@ -3869,7 +3829,7 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
     // Send max 2 questions at a time
     const batch = questions.slice(0, 2);
     const questionMsg = 'I just need a few more details.\n\n' + batch.join('\n\n');
-    await sendWhatsApp(from, questionMsg);
+    await sendToUser(from, questionMsg);
 
     // Seed the conversation context so Claude knows what was extracted and what was asked
     const contextMsg = 'User uploaded resume. Extracted data:\n' +
@@ -3886,7 +3846,7 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
   } else {
     // No missing fields — ready to generate
     const readyMsg = 'Your resume data looks complete! Reply *YES* to generate your resume, or tell me if you want to change anything.';
-    await sendWhatsApp(from, readyMsg);
+    await sendToUser(from, readyMsg);
     await db.addMessage(resumeReq.id, 'incoming', 'User uploaded resume with complete data.');
     await db.tagLastIncomingMessage(from, 'document').catch(err => console.error('tag document error:', err.message));
     await db.addMessage(resumeReq.id, 'outgoing', understanding + '\n\n' + readyMsg);
@@ -3940,7 +3900,7 @@ async function extractAndSaveFromConversation(resumeRequestId) {
 
   try {
     const extraction = await anthropic.messages.create({
-      model: 'claude-opus-4-6',
+      model: CHAT_MODEL,
       max_tokens: 3000,
       system: EXTRACT_PROMPT,
       messages: [{ role: 'user', content: prompt }],
@@ -3952,44 +3912,11 @@ async function extractAndSaveFromConversation(resumeRequestId) {
   }
 }
 
-// ─── Download WhatsApp media (Meta Cloud API) ───────────────────────────────
-
-async function downloadWhatsAppMedia(mediaId, contentType) {
-  // Step 1: Get media URL from Meta
-  const urlRes = await fetch(`https://graph.facebook.com/v22.0/${mediaId}`, {
-    headers: { 'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}` },
-  });
-  if (!urlRes.ok) {
-    throw new Error('Media URL fetch failed: ' + urlRes.status);
-  }
-  const { url } = await urlRes.json();
-
-  // Step 2: Download the actual file
-  const mediaRes = await fetch(url, {
-    headers: { 'Authorization': `Bearer ${process.env.WA_ACCESS_TOKEN}` },
-  });
-  if (!mediaRes.ok) {
-    throw new Error('Media download failed: ' + mediaRes.status);
-  }
-
-  const arrayBuffer = await mediaRes.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
-
-  const ext = contentType === 'application/pdf' ? 'pdf' : 'docx';
-  const tmpPath = path.join(os.tmpdir(), 'upload-' + crypto.randomUUID() + '.' + ext);
-  fs.writeFileSync(tmpPath, buffer);
-
-  return { buffer, tmpPath };
-}
-
 // ─── Ask Claude ──────────────────────────────────────────────────────────────
+// Prompt caching: the system prompt and the conversation so far are marked
+// cacheable, so each new turn re-reads them at ~10% of the normal input price.
 
-async function askClaude(resumeRequestId, userMessage) {
-  await db.addMessage(resumeRequestId, 'incoming', userMessage);
-  const messages = await db.getConversationMessages(resumeRequestId);
-
-  // Prepend uploaded resume summary if available
-  const resumeSummary = await db.getResumeSummary(resumeRequestId);
+function buildSystemPrompt(resumeSummary) {
   let systemPrompt = SYSTEM_PROMPT;
   if (resumeSummary) {
     systemPrompt += '\n\nUPLOADED RESUME SUMMARY\n\n' + resumeSummary +
@@ -3997,88 +3924,41 @@ async function askClaude(resumeRequestId, userMessage) {
       'Do not ask the user again for information already contained in this summary. ' +
       'Only ask questions about missing details that could strengthen the resume.';
   }
+  return systemPrompt;
+}
 
+async function callChatModel(resumeRequestId, systemPrompt, messages) {
+  const cached = messages.map(m => ({ ...m }));
+  const last = cached[cached.length - 1];
+  if (last && typeof last.content === 'string' && last.content) {
+    last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }];
+  }
   const response = await anthropic.messages.create({
-    model: 'claude-opus-4-6',
+    model: CHAT_MODEL,
     max_tokens: 1024,
-    system: systemPrompt,
-    messages,
+    system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+    messages: cached,
   });
+  const u = response.usage || {};
+  console.log('[CLAUDE USAGE]', resumeRequestId, JSON.stringify({
+    in: u.input_tokens, cache_write: u.cache_creation_input_tokens, cache_read: u.cache_read_input_tokens, out: u.output_tokens,
+  }));
+  const textBlock = (response.content || []).find(b => b.type === 'text');
+  return textBlock ? textBlock.text : '';
+}
 
-  const assistantText = response.content[0].text;
-  await db.addMessage(resumeRequestId, 'outgoing', assistantText);
-  return assistantText;
+async function askClaude(resumeRequestId, userMessage) {
+  await db.addMessage(resumeRequestId, 'incoming', userMessage);
+  return askClaudeRaw(resumeRequestId);
 }
 
 // askClaudeRaw: same as askClaude but does NOT add the incoming message (already added by caller)
 async function askClaudeRaw(resumeRequestId) {
   const messages = await db.getConversationMessages(resumeRequestId);
-
   const resumeSummary = await db.getResumeSummary(resumeRequestId);
-  let systemPrompt = SYSTEM_PROMPT;
-  if (resumeSummary) {
-    systemPrompt += '\n\nUPLOADED RESUME SUMMARY\n\n' + resumeSummary +
-      '\n\nThe user has already provided the above information in their uploaded resume or documents. ' +
-      'Do not ask the user again for information already contained in this summary. ' +
-      'Only ask questions about missing details that could strengthen the resume.';
-  }
-
-  const response = await anthropic.messages.create({
-    model: 'claude-opus-4-6',
-    max_tokens: 1024,
-    system: systemPrompt,
-    messages,
-  });
-
-  const assistantText = response.content[0].text;
+  const assistantText = await callChatModel(resumeRequestId, buildSystemPrompt(resumeSummary), messages);
   await db.addMessage(resumeRequestId, 'outgoing', assistantText);
   return assistantText;
-}
-
-// ─── Razorpay payment link ───────────────────────────────────────────────────
-
-async function createPaymentLink(from, resumeReq) {
-  if (!razorpay) return 'Payment is not configured. Please contact support.';
-
-  try {
-    // Look up ad tracking for this user — never let this block payment
-    let refParam = '';
-    let adShortId = '';
-    let adFbclid = '';
-    try {
-      const userTracking = await db.getUserAdTracking(from);
-      if (userTracking?.ad_short_id) {
-        refParam = '?ref=' + userTracking.ad_short_id;
-        adShortId = userTracking.ad_short_id;
-        adFbclid = userTracking.fbclid || '';
-      }
-    } catch (trackErr) {
-      console.error('[AD_TRACKING] Lookup error in createPaymentLink (non-fatal):', trackErr.message);
-    }
-
-    const link = await razorpay.paymentLink.create({
-      amount: PAYMENT_AMOUNT,
-      currency: 'INR',
-      description: 'ResumeWala - Professional Resume',
-      notes: {
-        resume_request_id: resumeReq.id,
-        phone: from,
-        ad_short_id: adShortId,
-        fbclid: adFbclid,
-      },
-      callback_url: (process.env.BASE_URL || '') + '/payment-success' + refParam,
-      callback_method: 'get',
-    });
-
-    // Store payment in database
-    await db.createPayment(resumeReq.id, link.id, PAYMENT_AMOUNT);
-    await db.addMessage(resumeReq.id, 'system', 'payment_link_sent', 'system');
-
-    return link.short_url;
-  } catch (err) {
-    console.error('Razorpay error:', err);
-    return 'Could not create payment link. Please try again.';
-  }
 }
 
 // ─── DOCX generation ─────────────────────────────────────────────────────────
@@ -4668,9 +4548,10 @@ async function start() {
   console.log('ENV PORT:', process.env.PORT);
   console.log('NODE_ENV:', process.env.NODE_ENV);
   console.log('DATABASE_URL:', process.env.DATABASE_URL ? 'SET' : 'NOT SET');
-  console.log('WA_PHONE_NUMBER_ID:', process.env.WA_PHONE_NUMBER_ID ? 'SET' : 'NOT SET');
-  console.log('WA_ACCESS_TOKEN:', process.env.WA_ACCESS_TOKEN ? 'SET' : 'NOT SET');
-  console.log('WA_VERIFY_TOKEN:', process.env.WA_VERIFY_TOKEN ? 'SET' : 'NOT SET');
+  console.log('RAZORPAY_WEBHOOK_SECRET:', process.env.RAZORPAY_WEBHOOK_SECRET ? 'SET' : 'NOT SET (webhook backup path off)');
+  console.log('META_CAPI_TOKEN:', process.env.META_CAPI_TOKEN ? 'SET' : 'NOT SET (browser Purchase only)');
+  console.log('Email:', email.isEnabled() ? 'ENABLED' : 'DISABLED (no follow-up or resume emails)');
+  console.log('Chat model:', CHAT_MODEL);
   console.log('ANTHROPIC_API_KEY:', process.env.ANTHROPIC_API_KEY ? 'SET' : 'NOT SET');
   console.log('GROQ_API_KEY:', process.env.GROQ_API_KEY ? 'SET' : 'NOT SET');
   console.log('Starting Express server...');
@@ -4689,6 +4570,12 @@ async function start() {
   server.on('error', (err) => {
     console.error('SERVER ERROR:', err);
   });
+
+  // Hourly cleanup: expired resume files and admin sessions
+  setInterval(() => {
+    db.cleanupExpired().catch(err => console.error('[CLEANUP] error:', err.message));
+  }, 60 * 60 * 1000);
+  db.cleanupExpired().catch(err => console.error('[CLEANUP] error:', err.message));
 
   // Schedule daily drop-off follow-up cron at 18:00 IST (Asia/Kolkata)
   scheduleDailyAtIST(FOLLOWUP_HOUR_IST, FOLLOWUP_MINUTE_IST, runDropoffFollowups);

@@ -12,7 +12,7 @@ const PROD_BASE_URL = 'https://whatsapp-resume-bot-production.up.railway.app';
 function buildReferralLink(req, referralId) {
   const envBase = (process.env.BASE_URL && process.env.BASE_URL.trim()) || '';
   const base = envBase || PROD_BASE_URL;
-  return base.replace(/\/$/, '') + '/start?ref=' + referralId;
+  return base.replace(/\/$/, '') + '/chat?ref=' + referralId;
 }
 
 function normalizePhone(input) {

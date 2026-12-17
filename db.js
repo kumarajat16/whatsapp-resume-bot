@@ -4,11 +4,10 @@ if (!process.env.DATABASE_URL) {
   console.error('WARNING: DATABASE_URL environment variable is not set. Database operations will fail.');
 }
 
+const isLocalDb = /@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL || '') || process.env.PGSSLMODE === 'disable';
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: false,
-  },
+  ssl: isLocalDb ? false : { rejectUnauthorized: false },
 });
 
 async function initDb() {
@@ -184,6 +183,287 @@ async function initDb() {
      VALUES ('resume_delivery', 'final_resume_links_post_payment', 'en')
      ON CONFLICT (template_key) DO NOTHING`
   );
+
+  // ─── Web app (replaces the WhatsApp channel) ───────────────────────────
+  // users.phone_number stays the internal user key that every table joins on.
+  // Web visitors get a key like "web_1a2b3c..." and a browser cookie token.
+  await addUserCol('channel', "TEXT DEFAULT 'whatsapp'");
+  await addUserCol('web_token', 'TEXT');
+  await addUserCol('contact_phone', 'TEXT');
+  await addUserCol('email', 'TEXT');
+  await addUserCol('contact_name', 'TEXT');
+  await addUserCol('signup_ip', 'TEXT');
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_users_web_token ON users(web_token) WHERE web_token IS NOT NULL');
+
+  // Payments made through Razorpay Checkout use orders, not payment links
+  await pool.query('ALTER TABLE payments ADD COLUMN IF NOT EXISTS razorpay_order_id TEXT');
+  // Browser details captured when the order is made, for the Meta Purchase event
+  await pool.query('ALTER TABLE payments ADD COLUMN IF NOT EXISTS meta JSONB');
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_payments_order ON payments(razorpay_order_id) WHERE razorpay_order_id IS NOT NULL');
+
+  // What the user sees in the web chat (bot messages, cards, their own messages)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS web_messages (
+      id BIGSERIAL PRIMARY KEY,
+      user_key TEXT NOT NULL,
+      sender TEXT NOT NULL,              -- 'bot' | 'user'
+      kind TEXT NOT NULL DEFAULT 'text', -- text | filler | voice | file | payment | resume | notice
+      body TEXT,
+      data JSONB,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_web_messages_user ON web_messages(user_key, id);
+  `);
+
+  // Generated resume files, kept in Postgres so links survive restarts
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS resume_files (
+      token TEXT PRIMARY KEY,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      content BYTEA NOT NULL,
+      user_key TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_resume_files_expires ON resume_files(expires_at);
+  `);
+
+  // Admin logins, kept in Postgres so they survive restarts
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS admin_sessions (
+      token TEXT PRIMARY KEY,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+  `);
+}
+
+// ─── Web user helpers ──────────────────────────────────────────────────────
+
+async function createWebUser(userKey, webToken, ip) {
+  const result = await pool.query(
+    `INSERT INTO users (phone_number, channel, web_token, signup_ip)
+     VALUES ($1, 'web', $2, $3) RETURNING *`,
+    [userKey, webToken, ip || null]
+  );
+  return result.rows[0];
+}
+
+async function getUserByWebToken(webToken) {
+  if (!webToken) return null;
+  const result = await pool.query('SELECT * FROM users WHERE web_token = $1', [webToken]);
+  return result.rows[0] || null;
+}
+
+async function getUserByKey(userKey) {
+  const result = await pool.query('SELECT * FROM users WHERE phone_number = $1', [userKey]);
+  return result.rows[0] || null;
+}
+
+async function countWebSignupsFromIp(ip) {
+  const result = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM users
+     WHERE signup_ip = $1 AND created_at >= NOW() - INTERVAL '24 hours'`,
+    [ip]
+  );
+  return result.rows[0].n;
+}
+
+async function updateUserContact(userKey, { contactPhone, email, name }) {
+  await pool.query(
+    `UPDATE users SET
+       contact_phone = COALESCE(NULLIF($2, ''), contact_phone),
+       email = COALESCE(NULLIF($3, ''), email),
+       contact_name = COALESCE(NULLIF($4, ''), contact_name),
+       updated_at = NOW()
+     WHERE phone_number = $1`,
+    [userKey, contactPhone || '', email || '', name || '']
+  );
+}
+
+// Delete everything we hold for one user (privacy page promise)
+async function deleteUserData(userKey) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM web_messages WHERE user_key = $1', [userKey]);
+    await client.query('DELETE FROM resume_files WHERE user_key = $1', [userKey]);
+    await client.query('DELETE FROM generated_resumes WHERE phone_number = $1', [userKey]);
+    await client.query('DELETE FROM referral_attributions WHERE phone_number = $1', [userKey]).catch(() => {});
+    // resume_requests, resume_data, messages and payments cascade from users
+    await client.query('DELETE FROM users WHERE phone_number = $1', [userKey]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// ─── Web chat feed helpers ─────────────────────────────────────────────────
+
+async function addWebMessage(userKey, sender, kind, body, data) {
+  const result = await pool.query(
+    `INSERT INTO web_messages (user_key, sender, kind, body, data)
+     VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING id::int AS id, sender, kind, body, data, created_at`,
+    [userKey, sender, kind || 'text', body || null, data ? JSON.stringify(data) : null]
+  );
+  return result.rows[0];
+}
+
+async function getWebMessages(userKey, afterId, limit) {
+  // First load: the newest messages. Polling: everything after the last seen id.
+  const sql = afterId > 0
+    ? `SELECT id::int AS id, sender, kind, body, data, created_at FROM web_messages
+       WHERE user_key = $1 AND id > $2 ORDER BY id ASC LIMIT $3`
+    : `SELECT id::int AS id, sender, kind, body, data, created_at FROM (
+         SELECT * FROM web_messages WHERE user_key = $1 AND id > $2
+         ORDER BY id DESC LIMIT $3
+       ) t ORDER BY id ASC`;
+  const result = await pool.query(sql, [userKey, afterId || 0, limit || 200]);
+  return result.rows;
+}
+
+// ─── Resume file storage ───────────────────────────────────────────────────
+
+async function saveResumeFile(token, filename, mimeType, content, userKey, expiresAt) {
+  await pool.query(
+    `INSERT INTO resume_files (token, filename, mime_type, content, user_key, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [token, filename, mimeType, content, userKey || null, expiresAt]
+  );
+}
+
+async function getResumeFile(token) {
+  const result = await pool.query(
+    'SELECT filename, mime_type, content FROM resume_files WHERE token = $1 AND expires_at > NOW()',
+    [token]
+  );
+  return result.rows[0] || null;
+}
+
+// ─── Admin session storage ─────────────────────────────────────────────────
+
+async function createAdminSession(token, ttlMs) {
+  await pool.query(
+    'INSERT INTO admin_sessions (token, expires_at) VALUES ($1, NOW() + ($2 || \' milliseconds\')::interval)',
+    [token, String(ttlMs)]
+  );
+}
+
+async function isAdminSessionValid(token) {
+  if (!token) return false;
+  const result = await pool.query('SELECT 1 FROM admin_sessions WHERE token = $1 AND expires_at > NOW()', [token]);
+  return result.rows.length > 0;
+}
+
+async function deleteAdminSession(token) {
+  await pool.query('DELETE FROM admin_sessions WHERE token = $1', [token]);
+}
+
+async function cleanupExpired() {
+  const files = await pool.query('DELETE FROM resume_files WHERE expires_at <= NOW()');
+  const sessions = await pool.query('DELETE FROM admin_sessions WHERE expires_at <= NOW()');
+  return { files: files.rowCount, sessions: sessions.rowCount };
+}
+
+// ─── Payment (Razorpay Checkout orders) ────────────────────────────────────
+
+async function createOrderPayment(resumeRequestId, orderId, amount, meta) {
+  const result = await pool.query(
+    'INSERT INTO payments (resume_request_id, razorpay_order_id, amount, meta) VALUES ($1, $2, $3, $4) RETURNING *',
+    [resumeRequestId, orderId, amount, meta ? JSON.stringify(meta) : null]
+  );
+  return result.rows[0];
+}
+
+async function getPaymentByOrderId(orderId) {
+  const result = await pool.query('SELECT * FROM payments WHERE razorpay_order_id = $1', [orderId]);
+  return result.rows[0] || null;
+}
+
+async function getPaidPaymentByPaymentId(paymentId) {
+  const result = await pool.query(
+    "SELECT * FROM payments WHERE razorpay_payment_id = $1 AND status = 'paid'",
+    [paymentId]
+  );
+  return result.rows[0] || null;
+}
+
+// Atomic: only the first caller flips a payment to paid (webhook and browser
+// verification can arrive together). Returns the row if this call flipped it.
+async function markOrderPaid(orderId, paymentId) {
+  const result = await pool.query(
+    `UPDATE payments SET status = 'paid', razorpay_payment_id = $2, updated_at = NOW()
+     WHERE razorpay_order_id = $1 AND status <> 'paid'
+     RETURNING *`,
+    [orderId, paymentId]
+  );
+  return result.rows[0] || null;
+}
+
+// Paid users who gave an email and dropped off after paying (email follow-up)
+async function getEmailFollowupCandidates(limit) {
+  const result = await pool.query(
+    `WITH latest_request AS (
+       SELECT DISTINCT ON (user_id) user_id, id AS request_id, status
+       FROM resume_requests
+       ORDER BY user_id, created_at DESC
+     ),
+     last_user_msg AS (
+       SELECT rr.user_id, MAX(m.created_at) AS last_at
+       FROM messages m
+       JOIN resume_requests rr ON m.resume_request_id = rr.id
+       WHERE m.direction = 'incoming'
+       GROUP BY rr.user_id
+     )
+     SELECT u.id AS user_id, u.phone_number, u.email, u.web_token, lr.request_id, lr.status,
+       CASE
+         WHEN lr.status IN ('awaiting_input', 'collecting_data') THEN 1
+         WHEN lr.status = 'payment_pending' THEN 2
+         WHEN lr.status IN ('payment_completed', 'generating') THEN 3
+       END AS dropoff_stage
+     FROM users u
+     JOIN latest_request lr ON lr.user_id = u.id
+     JOIN last_user_msg lum ON lum.user_id = u.id
+     WHERE u.channel = 'web'
+       AND u.email IS NOT NULL AND u.email <> ''
+       AND lum.last_at >= NOW() - INTERVAL '72 hours'
+       AND lum.last_at <= NOW() - INTERVAL '1 hour'
+       AND lr.status IN ('awaiting_input', 'collecting_data', 'payment_pending', 'payment_completed', 'generating')
+       AND (u.last_followup_sent_at IS NULL OR u.last_followup_sent_at <= NOW() - INTERVAL '24 hours')
+     ORDER BY lum.last_at DESC
+     LIMIT $1`,
+    [limit]
+  );
+  return result.rows;
+}
+
+// Stage for the in-chat "welcome back" nudge (null when none applies)
+async function getReturnNudgeStage(userId) {
+  const result = await pool.query(
+    `SELECT rr.id AS request_id, rr.status,
+       (SELECT MAX(m.created_at) FROM messages m
+        JOIN resume_requests r2 ON m.resume_request_id = r2.id
+        WHERE r2.user_id = $1 AND m.direction = 'incoming') AS last_at,
+       u.last_followup_sent_at
+     FROM resume_requests rr JOIN users u ON u.id = rr.user_id
+     WHERE rr.user_id = $1
+     ORDER BY rr.created_at DESC LIMIT 1`,
+    [userId]
+  );
+  const r = result.rows[0];
+  if (!r || !r.last_at) return null;
+  const idleMs = Date.now() - new Date(r.last_at).getTime();
+  if (idleMs < 60 * 60 * 1000) return null;
+  if (r.last_followup_sent_at && Date.now() - new Date(r.last_followup_sent_at).getTime() < 24 * 60 * 60 * 1000) return null;
+  let stage = null;
+  if (['awaiting_input', 'collecting_data'].includes(r.status)) stage = 1;
+  else if (r.status === 'payment_pending') stage = 2;
+  else if (['payment_completed', 'generating'].includes(r.status)) stage = 3;
+  return stage ? { stage, request_id: r.request_id } : null;
 }
 
 // ─── User helpers ──────────────────────────────────────────────────────────
@@ -440,44 +720,6 @@ async function getResumeFullText(resumeRequestId) {
   return result.rows[0]?.resume_file_full_text || '';
 }
 
-// ─── Ad tracking helpers ──────────────────────────────────────────────────
-
-async function createAdTracking(shortId, fbclid) {
-  await pool.query(
-    'INSERT INTO ad_tracking (short_id, fbclid) VALUES ($1, $2) ON CONFLICT (short_id) DO NOTHING',
-    [shortId, fbclid || null]
-  );
-}
-
-async function getAdTracking(shortId) {
-  const result = await pool.query(
-    'SELECT * FROM ad_tracking WHERE short_id = $1',
-    [shortId]
-  );
-  return result.rows[0] || null;
-}
-
-async function attachAdTrackingToUser(phoneNumber, shortId, fbclid) {
-  await pool.query(
-    `UPDATE users SET ad_short_id = $1, fbclid = $2, ad_source = 'meta_ads', updated_at = NOW()
-     WHERE phone_number = $3`,
-    [shortId, fbclid || null, phoneNumber]
-  );
-  // Also update the ad_tracking record with the phone number
-  await pool.query(
-    'UPDATE ad_tracking SET phone_number = $1 WHERE short_id = $2',
-    [phoneNumber, shortId]
-  );
-}
-
-async function getUserAdTracking(phoneNumber) {
-  const result = await pool.query(
-    'SELECT ad_short_id, fbclid, ad_source FROM users WHERE phone_number = $1',
-    [phoneNumber]
-  );
-  return result.rows[0] || null;
-}
-
 // ─── Generated resumes helpers ────────────────────────────────────────────
 
 async function createGeneratedResume({ conversationId, phoneNumber, resumeContent, pdfUrl, docxUrl, triggerSource }) {
@@ -519,116 +761,7 @@ async function getGeneratedResumesByPhone(phoneNumber) {
   return result.rows;
 }
 
-// ─── 24-hour window check ────────────────────────────────────────────────
-
-async function getLastIncomingMessageTime(phoneNumber) {
-  // Last user-incoming message for this phone, regardless of resume_request.
-  // The WhatsApp 24h customer service window is at the phone-number level.
-  const result = await pool.query(
-    `SELECT MAX(m.created_at) AS last_at
-     FROM messages m
-     JOIN resume_requests rr ON m.resume_request_id = rr.id
-     JOIN users u ON rr.user_id = u.id
-     WHERE u.phone_number = $1 AND m.direction = 'incoming'`,
-    [phoneNumber]
-  );
-  return result.rows[0]?.last_at || null;
-}
-
-// ─── WhatsApp template config helpers ────────────────────────────────────
-
-async function listTemplates() {
-  const result = await pool.query(
-    'SELECT id, template_key, template_name, language_code, created_at, updated_at FROM whatsapp_templates ORDER BY template_key ASC'
-  );
-  return result.rows;
-}
-
-async function getTemplateByKey(templateKey) {
-  const result = await pool.query(
-    'SELECT id, template_key, template_name, language_code FROM whatsapp_templates WHERE template_key = $1',
-    [templateKey]
-  );
-  return result.rows[0] || null;
-}
-
-async function createTemplate({ templateKey, templateName, languageCode }) {
-  const result = await pool.query(
-    `INSERT INTO whatsapp_templates (template_key, template_name, language_code)
-     VALUES ($1, $2, $3) RETURNING *`,
-    [templateKey, templateName, languageCode || 'en']
-  );
-  return result.rows[0];
-}
-
-async function updateTemplate(id, { templateName, languageCode }) {
-  const result = await pool.query(
-    `UPDATE whatsapp_templates
-     SET template_name = COALESCE($2, template_name),
-         language_code = COALESCE($3, language_code),
-         updated_at = NOW()
-     WHERE id = $1
-     RETURNING *`,
-    [id, templateName || null, languageCode || null]
-  );
-  return result.rows[0] || null;
-}
-
-async function deleteTemplate(id) {
-  const result = await pool.query(
-    'DELETE FROM whatsapp_templates WHERE id = $1 RETURNING id',
-    [id]
-  );
-  return result.rowCount > 0;
-}
-
 // ─── Drop-off follow-up helpers ───────────────────────────────────────────
-
-// Returns users who:
-//   - sent their last incoming message between 1h and 24h ago (still inside
-//     WhatsApp's 24h customer-service window, but inactive for 1h+)
-//   - have a latest resume_request whose status maps to a follow-up stage
-//   - haven't received a follow-up in the last 24h
-async function getDropoffCandidates(limit) {
-  const result = await pool.query(
-    `WITH latest_request AS (
-       SELECT DISTINCT ON (user_id) user_id, id AS request_id, status, flow
-       FROM resume_requests
-       ORDER BY user_id, created_at DESC
-     ),
-     last_user_msg AS (
-       SELECT rr.user_id, MAX(m.created_at) AS last_at
-       FROM messages m
-       JOIN resume_requests rr ON m.resume_request_id = rr.id
-       WHERE m.direction = 'incoming'
-       GROUP BY rr.user_id
-     )
-     SELECT
-       u.id AS user_id,
-       u.phone_number,
-       u.last_followup_sent_at,
-       lr.request_id,
-       lr.status,
-       lum.last_at AS last_user_message_at,
-       CASE
-         WHEN lr.status IN ('awaiting_input', 'collecting_data') THEN 1
-         WHEN lr.status = 'payment_pending' THEN 2
-         WHEN lr.status IN ('payment_completed', 'generating') THEN 3
-         ELSE NULL
-       END AS dropoff_stage
-     FROM users u
-     JOIN latest_request lr ON lr.user_id = u.id
-     JOIN last_user_msg lum ON lum.user_id = u.id
-     WHERE lum.last_at >= NOW() - INTERVAL '24 hours'
-       AND lum.last_at <= NOW() - INTERVAL '1 hour'
-       AND lr.status IN ('awaiting_input', 'collecting_data', 'payment_pending', 'payment_completed', 'generating')
-       AND (u.last_followup_sent_at IS NULL OR u.last_followup_sent_at <= NOW() - INTERVAL '24 hours')
-     ORDER BY lum.last_at DESC
-     LIMIT $1`,
-    [limit]
-  );
-  return result.rows;
-}
 
 // Atomic claim: only one process can mark a user as followed-up per 24h
 async function markFollowupSent(userId) {
@@ -645,6 +778,26 @@ async function markFollowupSent(userId) {
 
 module.exports = {
   pool,
+  createWebUser,
+  getUserByWebToken,
+  getUserByKey,
+  countWebSignupsFromIp,
+  updateUserContact,
+  deleteUserData,
+  addWebMessage,
+  getWebMessages,
+  saveResumeFile,
+  getResumeFile,
+  createAdminSession,
+  isAdminSessionValid,
+  deleteAdminSession,
+  cleanupExpired,
+  createOrderPayment,
+  getPaymentByOrderId,
+  getPaidPaymentByPaymentId,
+  markOrderPaid,
+  getEmailFollowupCandidates,
+  getReturnNudgeStage,
   initDb,
   findOrCreateUser,
   resetDailyLimitsIfNeeded,
@@ -668,19 +821,8 @@ module.exports = {
   getResumeSummary,
   saveResumeFullText,
   getResumeFullText,
-  createAdTracking,
-  getAdTracking,
-  attachAdTrackingToUser,
-  getUserAdTracking,
   createGeneratedResume,
   getGeneratedResumeById,
   getGeneratedResumesByPhone,
-  getLastIncomingMessageTime,
-  listTemplates,
-  getTemplateByKey,
-  createTemplate,
-  updateTemplate,
-  deleteTemplate,
-  getDropoffCandidates,
   markFollowupSent,
 };
