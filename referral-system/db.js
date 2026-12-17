@@ -217,7 +217,7 @@ async function listReferralUsersForAdmin(pool, opts) {
 async function getTaggedUsersForAdmin(pool, referralId) {
   const sql =
     'SELECT ' +
-    '  ra.phone_number, ' +
+    '  COALESCE(MAX(u.contact_phone), ra.phone_number) AS phone_number, ' +
     '  ra.attributed_at, ' +
     '  COALESCE(SUM(CASE WHEN p.status = \'paid\' THEN 1 ELSE 0 END), 0)::int AS paid_count ' +
     'FROM referral_attributions ra ' +
@@ -234,7 +234,7 @@ async function getTaggedUsersForAdmin(pool, referralId) {
 async function getTransactionsForAdmin(pool, referralId) {
   const sql =
     'SELECT ' +
-    '  ra.phone_number, ' +
+    '  COALESCE(MAX(u.contact_phone), ra.phone_number) AS phone_number, ' +
     '  COUNT(p.id)::int AS payment_count ' +
     'FROM referral_attributions ra ' +
     'JOIN users u ON u.phone_number = ra.phone_number ' +

@@ -51,7 +51,7 @@ const TESTIMONIALS_DATA = [
 const FAQ_DATA = [
   {
     q: 'What is ResumeWala?',
-    a: 'ResumeWala is an AI-powered resume builder on WhatsApp. Tell us about yourself in chat or voice, and we craft a professional, ATS-friendly resume in minutes.',
+    a: 'ResumeWala is an AI-powered resume builder you use right in your browser. Tell us about yourself by typing or with voice notes, and we craft a professional, ATS-friendly resume in minutes.',
   },
   {
     q: 'How does the referral program work?',
@@ -222,7 +222,7 @@ const LANDING_HTML = '<!DOCTYPE html><html lang="en"><head>' +
       FAQ_DATA.map(f => '<details><summary>' + f.q + '</summary><div class="faq-body">' + f.a + '</div></details>').join('') +
     '</section>' +
 
-    '<div class="footer">Made with ❤️ by ResumeWala · <a href="/start">Build a Resume</a></div>' +
+    '<div class="footer">Made with ❤️ by ResumeWala · <a href="/chat">Build a Resume</a></div>' +
   '</div>' +
 
   '<div class="toast" id="toast"></div>' +

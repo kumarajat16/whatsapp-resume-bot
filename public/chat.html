@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>ResumeWala — Build a job-winning resume in minutes</title>
+<meta name="description" content="Chat with ResumeWala's AI, type or send voice notes, and get a professional, ATS-friendly resume in PDF and Word.">
+<meta name="theme-color" content="#1F3864">
+<link rel="stylesheet" href="/static/chat.css?v=1">
+<!-- Meta Pixel Code -->
+<script>
+!function(f,b,e,v,n,t,s)
+{if(f.fbq)return;n=f.fbq=function(){n.callMethod?
+n.callMethod.apply(n,arguments):n.queue.push(arguments)};
+if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
+n.queue=[];t=b.createElement(e);t.async=!0;
+t.src=v;s=b.getElementsByTagName(e)[0];
+s.parentNode.insertBefore(t,s)}(window, document,'script',
+'https://connect.facebook.net/en_US/fbevents.js');
+fbq('init', '__META_PIXEL_ID__');
+fbq('track', 'PageView');
+fbq('track', 'ViewContent', {content_name: 'Resume chat'});
+</script>
+<noscript><img height="1" width="1" style="display:none"
+src="https://www.facebook.com/tr?id=__META_PIXEL_ID__&ev=PageView&noscript=1"
+/></noscript>
+<!-- End Meta Pixel Code -->
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="avatar" aria-hidden="true">RW</div>
+    <div class="title">
+      <div class="name">ResumeWala</div>
+      <div class="sub" id="subline">AI resume builder</div>
+    </div>
+    <button class="icon-btn" id="menuBtn" aria-label="Menu" aria-haspopup="true" aria-expanded="false">&#8942;</button>
+    <div class="menu" id="menu" role="menu" hidden>
+      <button role="menuitem" id="menuRestart">Start over</button>
+      <button role="menuitem" id="menuDelete" class="danger">Delete my data</button>
+      <a role="menuitem" href="/privacy" target="_blank" rel="noopener">Privacy policy</a>
+    </div>
+  </header>
+
+  <main class="feed" id="feed" aria-live="polite">
+    <div class="note">🔒 Your chat is private to this device. <a href="/privacy" target="_blank" rel="noopener">Privacy policy</a></div>
+    <div id="messages"></div>
+    <div class="typing" id="typing" hidden><span></span><span></span><span></span></div>
+  </main>
+
+  <div class="quick" id="quick" hidden></div>
+
+  <footer class="composer" id="composer">
+    <div class="compose-row" id="composeRow">
+      <button class="icon-btn attach" id="attachBtn" aria-label="Upload your current resume (PDF or Word)" title="Upload resume (PDF or Word)">📎</button>
+      <textarea id="input" rows="1" placeholder="Type a message" aria-label="Message" maxlength="4000"></textarea>
+      <button class="round-btn" id="micBtn" aria-label="Record a voice note" title="Record a voice note">🎤</button>
+      <button class="round-btn" id="sendBtn" aria-label="Send" hidden>&#10148;</button>
+    </div>
+    <div class="record-row" id="recordRow" hidden>
+      <button class="icon-btn" id="recCancel" aria-label="Cancel recording">✕</button>
+      <div class="rec-dot" aria-hidden="true"></div>
+      <div class="rec-time" id="recTime">0:00</div>
+      <div class="rec-hint">Recording… tap ➤ to send</div>
+      <button class="round-btn" id="recSend" aria-label="Send voice note">&#10148;</button>
+    </div>
+    <input type="file" id="fileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+    <input type="file" id="audioInput" accept="audio/*" hidden>
+  </footer>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<div class="dialog-backdrop" id="dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+    <h2 id="dialogTitle"></h2>
+    <p id="dialogText"></p>
+    <div class="dialog-actions">
+      <button class="btn ghost" id="dialogCancel">Cancel</button>
+      <button class="btn" id="dialogOk">OK</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/chat.js?v=1" defer></script>
+</body>
+</html>
