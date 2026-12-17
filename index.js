@@ -903,6 +903,9 @@ function runForUser(userKey, label, fn) {
     .then(fn)
     .catch(async err => {
       console.error(label + ' ERROR:', err);
+      if (/credit balance/i.test(err?.message || '')) {
+        console.error('[ANTHROPIC] Credit balance too low: top up the Anthropic account to restore AI replies.');
+      }
       await sendToUser(userKey, 'Something went wrong. Please try again.').catch(console.error);
     })
     .finally(() => busyUsers.delete(userKey));
@@ -3805,7 +3808,10 @@ async function processMediaUpload(from, userId, buffer, tmpPath, contentType) {
     resumeData = parseStructuredText(extraction.content[0].text);
   } catch (err) {
     console.error('Extraction error:', err.message);
-    await sendToUser(from, 'Could not extract data. Type "2" to create a resume manually.');
+    if (/credit balance/i.test(err.message || '')) {
+      console.error('[ANTHROPIC] Credit balance too low: top up the Anthropic account to restore AI replies.');
+    }
+    await sendToUser(from, "Sorry, I couldn't read the details from your resume just now. Please send the file again in a few minutes, or tell me you'd like to create a new resume from scratch instead.");
     return;
   }
 
